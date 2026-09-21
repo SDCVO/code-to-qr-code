@@ -8,6 +8,7 @@
   <script src="pako.min.js"></script>
   <script src="jszip.min.js"></script>
   <script src="reedsolomon.js"></script>
+  <script src="../shared/protocol-v3.js"></script>
   <style>
     :root {
       --bg: #1e1e2e;
@@ -191,7 +192,7 @@
 </head>
 <body>
   <h1>Code to QR — Encoder</h1>
-  <p class="subtitle">Convert any file into animated QR codes — now with compression and GIF export</p>
+  <p class="subtitle">Convert any file into animated QR codes — RGB tri-channel encoding, compression, and animated export</p>
 
   <div class="card">
     <h2>1. Select Files</h2>
@@ -222,19 +223,36 @@
       </div>
     </div>
     <div class="actions hidden" id="rs-section" style="margin-top:12px;gap:12px;align-items:center;">
-      <span style="font-size:0.9em;">Reed-Solomon parity:</span>
+      <span style="font-size:0.9em;">Striped recovery:</span>
       <button id="btn-rs-off" style="padding:4px 12px;font-size:0.8em;">Off</button>
-      <button id="btn-rs-2" style="padding:4px 12px;font-size:0.8em;">+2</button>
-      <button id="btn-rs-5" style="padding:4px 12px;font-size:0.8em;">+5</button>
-      <button id="btn-rs-10" style="padding:4px 12px;font-size:0.8em;">+10</button>
+      <button id="btn-rs-2" style="padding:4px 12px;font-size:0.8em;">Low 12%</button>
+      <button id="btn-rs-5" style="padding:4px 12px;font-size:0.8em;">Balanced 25%</button>
+      <button id="btn-rs-10" style="padding:4px 12px;font-size:0.8em;">High 38%</button>
       <span class="badge" id="rs-overhead">no recovery</span>
     </div>
     <div class="hidden" id="density-section" style="margin-top:12px;">
       <div style="display:flex;gap:16px;align-items:center;flex-wrap:wrap;">
         <div style="display:flex;align-items:center;gap:8px;">
-          <label style="font-size:0.9em;">Chunk size:</label>
-          <input type="range" id="chunk-size-slider" min="100" max="800" step="50" value="500" style="width:120px;">
-          <span id="chunk-size-val" style="font-size:0.85em;min-width:50px;">500</span>
+          <label style="font-size:0.9em;">Profile:</label>
+          <select id="transfer-profile" style="padding:4px 8px;font-size:0.85em;background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:4px;">
+            <option value="balanced" selected>Balanced</option>
+            <option value="reliable-camera">Reliable camera</option>
+            <option value="fast-camera">Fast camera</option>
+            <option value="file-export">File export</option>
+            <option value="custom">Custom</option>
+          </select>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <label style="font-size:0.9em;">Mode:</label>
+          <select id="qr-color-mode" style="padding:4px 8px;font-size:0.85em;background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:4px;">
+            <option value="color" selected>Color RGB</option>
+            <option value="bw">Black &amp; white</option>
+          </select>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <label style="font-size:0.9em;">QR version:</label>
+          <input type="range" id="qr-version-slider" min="1" max="40" step="1" value="20" style="width:120px;">
+          <span id="qr-version-val" style="font-size:0.85em;min-width:95px;">v20 · 97x97</span>
         </div>
         <div style="display:flex;align-items:center;gap:8px;">
           <label style="font-size:0.9em;">Error correction:</label>
@@ -247,6 +265,7 @@
         </div>
         <span class="badge" id="density-info">—</span>
       </div>
+      <div class="export-status hidden" id="encoder-error" style="margin-top:8px;"></div>
     </div>
   </div>
 
@@ -269,7 +288,7 @@
       <button id="btn-reset" class="secondary">Reset</button>
       <div class="speed-control">
         <label>FPS: <span id="fps-val">3</span></label>
-        <input type="range" id="fps-slider" min="1" max="10" value="3">
+        <input type="range" id="fps-slider" min="1" max="25" value="3">
       </div>
       <span class="badge" id="loop-badge">Loop 1</span>
     </div>
@@ -281,18 +300,20 @@
       </p>
       <div class="export-options">
         <button id="btn-gif">Export GIF</button>
+        <button id="btn-apng">Export APNG</button>
         <button id="btn-video">Export Video (MP4/WebM)</button>
-        <label>Loops: <input type="number" id="gif-loops" value="2" min="1" max="10"></label>
+        <label>Loops: <input type="number" id="gif-loops" value="1" min="1" max="10"></label>
         <label>Delay (ms): <input type="number" id="gif-delay" value="400" min="100" max="2000" step="50"></label>
       </div>
       <div class="export-status hidden" id="gif-status"></div>
+      <div class="export-status hidden" id="apng-status"></div>
       <div class="export-status hidden" id="video-status"></div>
     </div>
 
     <div class="tip">
       <strong>Two ways to transfer:</strong><br>
       &bull; <strong>Record screen</strong> with phone camera while QR codes animate<br>
-      &bull; <strong>Export GIF</strong> and send via AirDrop/Bluetooth/USB to receiving computer<br>
+      &bull; <strong>Export APNG or GIF</strong> and send via AirDrop/Bluetooth/USB to receiving computer<br>
       Then open <strong>decoder/index.html</strong> to extract the file.
     </div>
   </div>
@@ -323,10 +344,12 @@
     var fpsSlider = document.getElementById('fps-slider');
     var loopBadge = document.getElementById('loop-badge');
     var btnGif = document.getElementById('btn-gif');
+    var btnApng = document.getElementById('btn-apng');
     var btnVideo = document.getElementById('btn-video');
     var gifLoopsInput = document.getElementById('gif-loops');
     var gifDelayInput = document.getElementById('gif-delay');
     var gifStatus = document.getElementById('gif-status');
+    var apngStatus = document.getElementById('apng-status');
     var videoStatus = document.getElementById('video-status');
     var rsSection = document.getElementById('rs-section');
     var rsOverhead = document.getElementById('rs-overhead');
@@ -340,113 +363,217 @@
     var playing = false;
     var fps = 3;
     var loopCount = 1;
-    var intervalId = null;
+    var playTimer = null;
+    var playbackPumpTimer = null;
+    var playbackGeneration = 0;
+    var playbackFrameQueue = [];
+    var nextFrameAt = 0;
+    var FRAME_LOOKAHEAD = 3;
     var effectiveChunkSize = 500;
     var fixedSize = { w: 440, h: 440 };
-    var rsParity = 0;
+    var rsParity = 8;
 
     var densitySection = document.getElementById('density-section');
-    var chunkSizeSlider = document.getElementById('chunk-size-slider');
-    var chunkSizeVal = document.getElementById('chunk-size-val');
+    var transferProfileSelect = document.getElementById('transfer-profile');
+    var qrColorModeSelect = document.getElementById('qr-color-mode');
+    var qrVersionSlider = document.getElementById('qr-version-slider');
+    var qrVersionVal = document.getElementById('qr-version-val');
     var ecLevelSelect = document.getElementById('ec-level');
     var densityInfo = document.getElementById('density-info');
-    var userChunkSize = 500;
+    var encoderError = document.getElementById('encoder-error');
+    var userQrVersion = 20;
     var userEcLevel = 'M';
+    var transferProfile = 'balanced';
+    var qrColorMode = 'color';
+
+    var TRANSFER_PROFILES = {
+      'balanced': { version: 20, ec: 'M', fps: 3, parity: 8, delay: 400 },
+      'reliable-camera': { version: 16, ec: 'Q', fps: 3, parity: 12, delay: 500 },
+      'fast-camera': { version: 18, ec: 'M', fps: 6, parity: 8, delay: 250 },
+      'file-export': { version: 30, ec: 'L', fps: 10, parity: 4, delay: 120 }
+    };
+
+    var QR_BYTE_CAPACITY = {
+      L: [0,17,32,53,78,106,134,154,192,230,271,321,367,425,458,520,586,644,718,792,858,929,1003,1091,1171,1273,1367,1465,1528,1628,1732,1840,1952,2068,2188,2303,2431,2563,2699,2809,2953],
+      M: [0,14,26,42,62,84,106,122,152,180,213,251,287,331,362,412,450,504,560,624,666,711,779,857,911,997,1059,1125,1190,1264,1370,1452,1538,1628,1722,1809,1911,1989,2099,2213,2331],
+      Q: [0,11,20,32,46,60,74,86,108,130,151,177,203,241,258,292,322,364,394,442,482,509,565,611,661,715,751,805,868,908,982,1030,1112,1168,1228,1283,1351,1423,1499,1579,1663],
+      H: [0,7,14,24,34,44,58,64,84,98,119,137,155,177,194,220,250,280,310,338,382,403,439,461,511,535,593,625,658,698,742,790,842,898,958,983,1051,1093,1139,1219,1273]
+    };
+
+    function updateQrVersionLabel() {
+      var modules = userQrVersion * 4 + 17;
+      qrVersionVal.textContent = 'v' + userQrVersion + ' · ' + modules + 'x' + modules;
+    }
+    updateQrVersionLabel();
+
+    function markCustomProfile() {
+      if (transferProfileSelect.value !== 'custom') {
+        transferProfileSelect.value = 'custom';
+        transferProfile = 'custom';
+      }
+    }
+
+    function getChunksPerImage() {
+      return qrColorMode === 'color' ? 3 : 1;
+    }
+
+    function getModeLabel() {
+      return qrColorMode === 'color' ? 'Color RGB' : 'Black & white';
+    }
+
+    function showEncoderError(message) {
+      encoderError.textContent = message;
+      encoderError.classList.remove('hidden');
+      encoderError.style.color = 'var(--error)';
+    }
+
+    function clearEncoderError() {
+      encoderError.textContent = '';
+      encoderError.classList.add('hidden');
+    }
 
     function setRsParity(n) {
       rsParity = n;
       var btns = [btnRsOff, btnRs2, btnRs5, btnRs10];
       btns.forEach(function(b) { b.style.background = ''; b.style.color = ''; });
-      var active = n === 0 ? btnRsOff : n === 2 ? btnRs2 : n === 5 ? btnRs5 : btnRs10;
+      var active = n === 0 ? btnRsOff : n === 4 ? btnRs2 : n === 8 ? btnRs5 : btnRs10;
       active.style.background = 'var(--success)';
       active.style.color = '#111';
-      rsOverhead.textContent = n === 0 ? 'no recovery' : 'recover up to ' + n + ' missing chunks';
+      rsOverhead.textContent = n === 0 ? 'no recovery' : 'up to ' + n + ' repairs per 32 data frames';
     }
 
-    btnRsOff.addEventListener('click', function() { setRsParity(0); reEncode(); });
-    btnRs2.addEventListener('click', function() { setRsParity(2); reEncode(); });
-    btnRs5.addEventListener('click', function() { setRsParity(5); reEncode(); });
-    btnRs10.addEventListener('click', function() { setRsParity(10); reEncode(); });
+    function applyTransferProfile(name) {
+      var profile = TRANSFER_PROFILES[name];
+      if (!profile) return;
+      stopPlayback();
+      transferProfile = name;
+      userQrVersion = profile.version;
+      userEcLevel = profile.ec;
+      fps = profile.fps;
+      qrVersionSlider.value = userQrVersion;
+      ecLevelSelect.value = userEcLevel;
+      fpsSlider.value = fps;
+      fpsVal.textContent = fps;
+      gifDelayInput.value = profile.delay;
+      setRsParity(profile.parity);
+      updateQrVersionLabel();
+      updateDensityInfo();
+      reEncode();
+    }
 
-    chunkSizeSlider.addEventListener('input', function() {
-      userChunkSize = parseInt(chunkSizeSlider.value);
-      chunkSizeVal.textContent = userChunkSize;
-      debouncedUpdateDensityInfo();
+    transferProfileSelect.addEventListener('change', function() {
+      applyTransferProfile(transferProfileSelect.value);
     });
-    chunkSizeSlider.addEventListener('change', function() { reEncode(); });
+
+    qrColorModeSelect.addEventListener('change', function() {
+      stopPlayback();
+      qrColorMode = qrColorModeSelect.value;
+      updateDensityInfo();
+      reEncode();
+    });
+
+    btnRsOff.addEventListener('click', function() { markCustomProfile(); setRsParity(0); reEncode(); });
+    btnRs2.addEventListener('click', function() { markCustomProfile(); setRsParity(4); reEncode(); });
+    btnRs5.addEventListener('click', function() { markCustomProfile(); setRsParity(8); reEncode(); });
+    btnRs10.addEventListener('click', function() { markCustomProfile(); setRsParity(12); reEncode(); });
+
+    qrVersionSlider.addEventListener('input', function() {
+      stopPlayback();
+      markCustomProfile();
+      userQrVersion = parseInt(qrVersionSlider.value);
+      updateQrVersionLabel();
+      updateDensityInfo();
+    });
+    qrVersionSlider.addEventListener('change', function() {
+      reEncode();
+    });
     ecLevelSelect.addEventListener('change', function() {
+      markCustomProfile();
       userEcLevel = ecLevelSelect.value;
       updateDensityInfo();
       reEncode();
     });
 
-    var maxChunkSizeCache = {};
+    function getSelectedQrCapacity() {
+      return QR_BYTE_CAPACITY[userEcLevel][userQrVersion];
+    }
 
-    function getMaxChunkSize(ec) {
-      if (maxChunkSizeCache[ec]) return maxChunkSizeCache[ec];
-      var sizes = [800, 750, 700, 650, 600, 550, 500, 450, 400, 350, 300, 250, 200, 150, 100];
-      for (var s = 0; s < sizes.length; s++) {
-        var payload = JSON.stringify({
-          v: 2, i: 0, n: 999, hash: '12345678', name: 'x'.repeat(40),
-          rs: 1, k: 999, sz: 99999, t: 'd', d: 'A'.repeat(sizes[s])
+    function buildFramesForCapacity(dataBytes, options, capacity) {
+      var low = 1;
+      var high = capacity;
+      var best = null;
+      var bestBodySize = 0;
+      while (low <= high) {
+        var mid = Math.floor((low + high) / 2);
+        var frames = QrProtocolV3.buildFrames(dataBytes, {
+          name: options.name,
+          hash: options.hash,
+          originalSize: options.originalSize,
+          chunkBodySize: mid,
+          gz: options.gz,
+          zip: options.zip,
+          mono: options.mono,
+          rsParity: options.rsParity
         });
-        try {
-          var qr = qrcode(0, ec);
-          qr.addData(payload);
-          qr.make();
-          maxChunkSizeCache[ec] = sizes[s];
-          return sizes[s];
-        } catch (e) { continue; }
+        var fits = true;
+        for (var i = 0; i < frames.length; i++) {
+          if (frames[i].bytes.length > capacity) {
+            fits = false;
+            break;
+          }
+        }
+        if (fits) {
+          best = frames;
+          bestBodySize = mid;
+          low = mid + 1;
+        } else {
+          high = mid - 1;
+        }
       }
-      maxChunkSizeCache[ec] = 100;
-      return 100;
+      return { frames: best, bodySize: bestBodySize };
     }
 
     function updateDensityInfo() {
-      if (!lastRawBytes) { densityInfo.textContent = '—'; return; }
-      var info = getCompressedBase64();
-      var base64 = info.base64;
-      var k = Math.ceil(base64.length / userChunkSize);
-      var payload = JSON.stringify({
-        v: 2, i: 0, n: k, hash: '12345678', name: 'x'.repeat(40),
-        rs: 1, k: k, sz: 99999, t: 'd', d: 'A'.repeat(userChunkSize)
-      });
-      try {
-        var qr = qrcode(0, userEcLevel);
-        qr.addData(payload);
-        qr.make();
-        var modules = qr.getModuleCount();
-        var cellSize = Math.floor(400 / modules);
-        var ver = Math.round((modules - 17) / 4);
-        densityInfo.textContent = k + ' chunks \u00b7 v' + ver + ' QR \u00b7 ' + cellSize + 'px cells';
-        densityInfo.className = 'badge ' + (cellSize >= 5 ? 'badge-success' : cellSize >= 3 ? 'badge-info' : 'badge-error');
-      } catch (e) {
-        var max = getMaxChunkSize(userEcLevel);
-        densityInfo.textContent = 'too large (max ' + max + ')';
-        densityInfo.className = 'badge badge-error';
+      var capacity = getSelectedQrCapacity();
+      var modules = userQrVersion * 4 + 17;
+      if (!lastRawBytes) {
+        densityInfo.textContent = 'capacity ' + capacity + ' bytes/frame · ' + modules + 'x' + modules + ' modules · ' + getModeLabel();
+        densityInfo.className = 'badge badge-info';
+        return;
       }
+      var info = getCompressedData();
+      var built = buildFramesForCapacity(info.dataToEncode, {
+        name: lastDisplayName || 'file',
+        hash: '12345678',
+        originalSize: lastRawBytes.length,
+        gz: info.useCompressed,
+        zip: lastIsZip,
+        mono: qrColorMode === 'bw',
+        rsParity: rsParity
+      }, capacity);
+      if (!built.frames) {
+        densityInfo.textContent = 'metadata too large for selected version';
+        densityInfo.className = 'badge badge-error';
+        return;
+      }
+      var cellSize = Math.floor(400 / modules);
+      var imageCount = Math.ceil(built.frames.length / getChunksPerImage());
+      densityInfo.textContent = imageCount + ' images · ' + built.frames.length + ' chunks · ' + built.bodySize + ' body bytes/frame · ' + getModeLabel();
+      densityInfo.className = 'badge ' + (cellSize >= 5 ? 'badge-success' : cellSize >= 3 ? 'badge-info' : 'badge-error');
     }
 
     var lastRawBytes = null;
     var lastDisplayName = '';
     var lastIsZip = false;
     var cachedCompressed = null;
-    var cachedBase64 = '';
-    var densityDebounceId = null;
 
-    function getCompressedBase64() {
+    function getCompressedData() {
       if (cachedCompressed && cachedCompressed.rawBytes === lastRawBytes) return cachedCompressed;
       var compressed = pako.gzip(lastRawBytes);
       var useCompressed = compressed.length < lastRawBytes.length;
       var dataToEncode = useCompressed ? compressed : lastRawBytes;
-      var base64 = bytesToBase64(dataToEncode);
-      cachedCompressed = { rawBytes: lastRawBytes, base64: base64, compressed: compressed, useCompressed: useCompressed };
+      cachedCompressed = { rawBytes: lastRawBytes, dataToEncode: dataToEncode, compressed: compressed, useCompressed: useCompressed };
       return cachedCompressed;
-    }
-
-    function debouncedUpdateDensityInfo() {
-      if (densityDebounceId) clearTimeout(densityDebounceId);
-      densityDebounceId = setTimeout(updateDensityInfo, 150);
     }
 
     function reEncode() {
@@ -473,12 +600,36 @@
       return btoa(str);
     }
 
-    function drawQrToCanvas(cvs, text, fixedWidth, fixedHeight) {
-      var qr = qrcode(0, userEcLevel);
-      qr.addData(text);
-      qr.make();
+    var QR_MASK_PATTERN = 4;
+    var qrRasterCanvas = document.createElement('canvas');
+    var qrRasterCtx = qrRasterCanvas.getContext('2d');
+    var qrRasterPixels = null;
 
-      var moduleCount = qr.getModuleCount();
+    function ensureCanvasSize(cvs, width, height) {
+      if (cvs.width !== width) cvs.width = width;
+      if (cvs.height !== height) cvs.height = height;
+    }
+
+    function drawQrRaster(cvs, qrG, qrR, qrB, fixedWidth, fixedHeight) {
+      var moduleCount = qrG.getModuleCount();
+      var pixelLength = moduleCount * moduleCount * 4;
+      if (!qrRasterPixels || qrRasterPixels.length !== pixelLength) {
+        qrRasterPixels = new Uint8ClampedArray(pixelLength);
+      }
+      var pixels = qrRasterPixels;
+      var p = 0;
+      for (var row = 0; row < moduleCount; row++) {
+        for (var col = 0; col < moduleCount; col++) {
+          pixels[p++] = qrR && qrR.isDark(row, col) ? 0 : 255;
+          pixels[p++] = qrG.isDark(row, col) ? 0 : 255;
+          pixels[p++] = qrB && qrB.isDark(row, col) ? 0 : 255;
+          pixels[p++] = 255;
+        }
+      }
+
+      ensureCanvasSize(qrRasterCanvas, moduleCount, moduleCount);
+      qrRasterCtx.putImageData(new ImageData(pixels, moduleCount, moduleCount), 0, 0);
+
       var fw = fixedWidth || 440;
       var fh = fixedHeight || 440;
       var margin = 20;
@@ -488,42 +639,44 @@
       var offsetX = Math.floor((fw - qrSize) / 2);
       var offsetY = Math.floor((fh - qrSize) / 2);
 
-      cvs.width = fw;
-      cvs.height = fh;
-
+      ensureCanvasSize(cvs, fw, fh);
       var ctx = cvs.getContext('2d');
       ctx.fillStyle = '#FFFFFF';
-      ctx.fillRect(0, 0, cvs.width, cvs.height);
-
-      for (var row = 0; row < moduleCount; row++) {
-        for (var col = 0; col < moduleCount; col++) {
-          if (qr.isDark(row, col)) {
-            ctx.fillStyle = '#000000';
-            ctx.fillRect(offsetX + col * cellSize, offsetY + row * cellSize, cellSize, cellSize);
-          }
-        }
-      }
+      ctx.fillRect(0, 0, fw, fh);
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(qrRasterCanvas, 0, 0, moduleCount, moduleCount,
+        offsetX, offsetY, qrSize, qrSize);
     }
 
-    function getQrModuleCount(text) {
-      try {
-        var qr = qrcode(0, userEcLevel);
-        qr.addData(text);
-        qr.make();
-        return qr.getModuleCount();
-      } catch (e) {
-        return 0;
-      }
+    function drawQrToCanvas(cvs, data, fixedWidth, fixedHeight) {
+      var qr = qrcode(userQrVersion, userEcLevel);
+      qr.addData(data);
+      qr.make(QR_MASK_PATTERN);
+      drawQrRaster(cvs, qr, qr, qr, fixedWidth, fixedHeight);
+    }
+
+    function chunkPayload(chunk) {
+      return chunk && chunk.bytes instanceof Uint8Array ? chunk.bytes : JSON.stringify(chunk);
+    }
+
+    // Overlays three independent QR codes into a single RGB image.
+    // Each channel is driven by its own QR's dark/light state, so every pixel
+    // is one of 8 pure colours (the corners of the RGB cube). A null channel
+    // contributes all-light (255) to that component, appearing as the
+    // complement of whichever other channels are active.
+    function drawRgbQrToCanvas(cvs, dataG, dataR, dataB, fw, fh) {
+      var qrG = qrcode(userQrVersion, userEcLevel);
+      qrG.addData(dataG); qrG.make(QR_MASK_PATTERN);
+      var qrR = null, qrB = null;
+      if (dataR) { qrR = qrcode(userQrVersion, userEcLevel); qrR.addData(dataR); qrR.make(QR_MASK_PATTERN); }
+      if (dataB) { qrB = qrcode(userQrVersion, userEcLevel); qrB.addData(dataB); qrB.make(QR_MASK_PATTERN); }
+      drawQrRaster(cvs, qrG, qrR, qrB, fw, fh);
     }
 
     function calcFixedSize(chunksArr) {
-      var maxMod = 0;
-      for (var i = 0; i < chunksArr.length; i++) {
-        var m = getQrModuleCount(JSON.stringify(chunksArr[i]));
-        if (m > maxMod) maxMod = m;
-      }
-      var cellSize = Math.max(4, Math.floor(400 / maxMod));
-      var size = cellSize * maxMod + 40;
+      var modules = userQrVersion * 4 + 17;
+      var cellSize = Math.max(4, Math.floor(400 / modules));
+      var size = cellSize * modules + 40;
       return { w: size, h: size };
     }
 
@@ -532,16 +685,33 @@
         drawQrToCanvas(cvs, text, fixedSize.w, fixedSize.h);
         return true;
       } catch (err) {
-        var ctx = cvs.getContext('2d');
-        cvs.width = fixedSize.w;
-        cvs.height = fixedSize.h;
-        ctx.fillStyle = '#FFFFFF';
-        ctx.fillRect(0, 0, cvs.width, cvs.height);
-        ctx.fillStyle = '#FF0000';
-        ctx.font = '14px sans-serif';
-        ctx.fillText('Error: ' + err.message, 20, cvs.height / 2);
+        renderCanvasMessage(cvs, 'Error: ' + (err.message || err));
         return false;
       }
+    }
+
+    function renderCanvasMessage(cvs, message) {
+      cvs.width = fixedSize.w;
+      cvs.height = fixedSize.h;
+      var ctx = cvs.getContext('2d');
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, cvs.width, cvs.height);
+      ctx.fillStyle = '#B00020';
+      ctx.font = '14px sans-serif';
+      var words = String(message).split(' ');
+      var line = '';
+      var y = 32;
+      for (var i = 0; i < words.length; i++) {
+        var test = line ? line + ' ' + words[i] : words[i];
+        if (ctx.measureText(test).width > cvs.width - 40 && line) {
+          ctx.fillText(line, 20, y);
+          line = words[i];
+          y += 20;
+        } else {
+          line = test;
+        }
+      }
+      if (line) ctx.fillText(line, 20, y);
     }
 
     dropZone.addEventListener('dragover', function(e) { e.preventDefault(); dropZone.classList.add('dragover'); });
@@ -640,7 +810,7 @@
           var rawBytes = new Uint8Array(reader.result);
           encodeBytes(rawBytes, file.name, false);
         } catch (err) {
-          alert('Error: ' + err.message);
+          showEncoderError('Error reading file: ' + (err.message || err));
           console.error(err);
         }
       };
@@ -680,6 +850,7 @@
 
     function encodeBytes(rawBytes, displayName, isZip) {
       stopPlayback();
+      clearEncoderError();
       lastRawBytes = rawBytes;
       lastDisplayName = displayName;
       lastIsZip = isZip;
@@ -691,73 +862,38 @@
       var compressionFlag = useCompressed ? 1 : 0;
 
       var hash = simpleHash(rawBytes);
-      var base64 = bytesToBase64(dataToEncode);
+      var capacity = getSelectedQrCapacity();
+      var built = buildFramesForCapacity(dataToEncode, {
+        name: displayName,
+        hash: hash,
+        originalSize: rawBytes.length,
+        gz: compressionFlag === 1,
+        zip: isZip ? true : false,
+        mono: qrColorMode === 'bw',
+        rsParity: rsParity
+      }, capacity);
+      chunks = built.frames || [];
+      effectiveChunkSize = built.bodySize;
+      fixedSize = chunks.length ? calcFixedSize(chunks) : {
+        w: 440,
+        h: 440,
+        error: 'Metadata is too large for the selected QR version and error correction level.',
+        detail: ''
+      };
 
-      effectiveChunkSize = userChunkSize;
-      var maxForEc = getMaxChunkSize(userEcLevel);
-      if (effectiveChunkSize > maxForEc) effectiveChunkSize = maxForEc;
-
-      var dataChunkCount = Math.ceil(base64.length / effectiveChunkSize);
-      var dataChunks = [];
-      for (var i = 0; i < dataChunkCount; i++) {
-        dataChunks.push(base64.slice(i * effectiveChunkSize, (i + 1) * effectiveChunkSize));
+      if (fixedSize.error) {
+        fileMeta.classList.remove('hidden');
+        fileMeta.innerHTML = '<strong>' + escapeHtml(displayName) + '</strong> &middot; <span class="badge badge-error">' + escapeHtml(fixedSize.error) + '</span>';
+        densitySection.classList.remove('hidden');
+        encodeCard.classList.remove('hidden');
+        qrMeta.innerHTML = '<span class="badge badge-error">' + escapeHtml(fixedSize.error + (fixedSize.detail ? ' ' + fixedSize.detail : '')) + '</span>';
+        showEncoderError(fixedSize.error + (fixedSize.detail ? ' ' + fixedSize.detail : ''));
+        renderCanvasMessage(canvas, fixedSize.error + (fixedSize.detail ? ' ' + fixedSize.detail : ''));
+        return;
       }
-
-      var parityChunkData = [];
-      if (rsParity > 0 && dataChunkCount > 0) {
-        var chunkBytes = dataChunks.map(function(d) {
-          var b = [];
-          for (var c = 0; c < d.length; c++) b.push(d.charCodeAt(c));
-          return new Uint8Array(b);
-        });
-        parityChunkData = ReedSolomon.encode(chunkBytes, rsParity);
-      }
-
-      var totalCount = dataChunkCount + parityChunkData.length;
-      chunks = [];
-
-      for (var di = 0; di < dataChunkCount; di++) {
-        chunks.push({
-          v: 2,
-          i: di,
-          n: totalCount,
-          hash: hash,
-          name: displayName,
-          gz: compressionFlag,
-          zip: isZip ? 1 : 0,
-          rs: rsParity > 0 ? 1 : 0,
-          k: dataChunkCount,
-          sz: rawBytes.length,
-          t: 'd',
-          d: dataChunks[di]
-        });
-      }
-
-      for (var pi = 0; pi < parityChunkData.length; pi++) {
-        var pRaw = '';
-        for (var b2 = 0; b2 < parityChunkData[pi].length; b2++) {
-          pRaw += String.fromCharCode(parityChunkData[pi][b2]);
-        }
-        chunks.push({
-          v: 2,
-          i: dataChunkCount + pi,
-          n: totalCount,
-          hash: hash,
-          name: displayName,
-          gz: compressionFlag,
-          zip: isZip ? 1 : 0,
-          rs: rsParity > 0 ? 1 : 0,
-          k: dataChunkCount,
-          sz: rawBytes.length,
-          t: 'p',
-          d: btoa(pRaw)
-        });
-      }
-
-      fixedSize = calcFixedSize(chunks);
 
       fileMeta.classList.remove('hidden');
-      fileMeta.innerHTML = '<strong>' + escapeHtml(displayName) + '</strong> &middot; ' + formatSize(rawBytes.length) + ' &middot; ' + chunks.length + ' chunk' + (chunks.length !== 1 ? 's' : '') + ' &middot; Hash: <span style="font-size:1em;color:var(--accent)">' + hash + '</span>';
+      fileMeta.innerHTML = '<strong>' + escapeHtml(displayName) + '</strong> &middot; ' + formatSize(rawBytes.length) + ' &middot; ' + getNumImages() + ' image' + (getNumImages() !== 1 ? 's' : '') + ' &middot; ' + chunks.length + ' chunk' + (chunks.length !== 1 ? 's' : '') + ' &middot; Hash: <span style="font-size:1em;color:var(--accent)">' + hash + '</span>';
 
       if (useCompressed) {
         compStats.classList.remove('hidden');
@@ -778,10 +914,16 @@
       setRsParity(rsParity);
 
       encodeCard.classList.remove('hidden');
-      var metaParts = ['Base64 payload: ' + formatSize(base64.length) + ' &middot; chunk size: ' + effectiveChunkSize + ' bytes'];
+      var metaParts = [
+        'Binary payload: ' + formatSize(dataToEncode.length),
+        getModeLabel(),
+        'QR v' + userQrVersion + '-' + userEcLevel,
+        'capacity: ' + capacity + ' bytes/frame',
+        'body: ' + effectiveChunkSize + ' bytes/frame'
+      ];
       if (useCompressed) metaParts.push('<span class="badge badge-comp">gzip compressed</span>');
       if (isZip) metaParts.push('<span class="badge badge-comp">zipped</span>');
-      if (rsParity > 0) metaParts.push('<span class="badge badge-comp">RS +' + parityChunkData.length + ' parity (recover ' + rsParity + ')</span>');
+      if (rsParity > 0) metaParts.push('<span class="badge badge-comp">v4 striped RS · ' + (chunks.length - chunks[0].k) + ' parity</span>');
       qrMeta.innerHTML = metaParts.join(' &middot; ');
 
       currentFrame = 0;
@@ -791,24 +933,111 @@
       startPlayback();
     }
 
-    function renderFrame(index) {
-      var chunk = chunks[index];
-      var payload = JSON.stringify(chunk);
-      renderQrToCanvas(canvas, payload);
+    function getNumImages() { return Math.ceil(chunks.length / getChunksPerImage()); }
 
-      var pct = ((index + 1) / chunks.length * 100).toFixed(0);
-      progressFill.style.width = pct + '%';
-      frameInfo.textContent = 'Frame ' + (index + 1) + ' / ' + chunks.length;
+    function getFramePayloads(imageIdx) {
+      var base = imageIdx * getChunksPerImage();
+      return {
+        g: chunkPayload(chunks[base]),
+        r: qrColorMode === 'color' && chunks[base + 1] ? chunkPayload(chunks[base + 1]) : null,
+        b: qrColorMode === 'color' && chunks[base + 2] ? chunkPayload(chunks[base + 2]) : null
+      };
     }
 
-    function nextFrame() {
-      currentFrame++;
-      if (currentFrame >= chunks.length) {
-        currentFrame = 0;
+    function drawCurrentModeFrame(cvs, imageIdx, width, height) {
+      var payloads = getFramePayloads(imageIdx);
+      if (qrColorMode === 'color') {
+        drawRgbQrToCanvas(cvs, payloads.g, payloads.r, payloads.b, width, height);
+      } else {
+        drawQrToCanvas(cvs, payloads.g, width, height);
+      }
+    }
+
+    function updateFrameUi(imageIdx) {
+      var numImages = getNumImages();
+      progressFill.style.width = ((imageIdx + 1) / numImages * 100).toFixed(0) + '%';
+      frameInfo.textContent = 'Image ' + (imageIdx + 1) + ' / ' + numImages + ' · ' + chunks.length + ' chunks · ' + getModeLabel();
+    }
+
+    function renderFrame(imageIdx) {
+      try {
+        drawCurrentModeFrame(canvas, imageIdx, fixedSize.w, fixedSize.h);
+      } catch(err) {
+        renderCanvasMessage(canvas, 'Error: ' + (err.message || err));
+        return;
+      }
+      updateFrameUi(imageIdx);
+    }
+
+    function makePreparedFrame(imageIdx) {
+      var prepared = document.createElement('canvas');
+      drawCurrentModeFrame(prepared, imageIdx, fixedSize.w, fixedSize.h);
+      return { index: imageIdx, canvas: prepared };
+    }
+
+    function nextQueuedIndex() {
+      var lastIndex = playbackFrameQueue.length
+        ? playbackFrameQueue[playbackFrameQueue.length - 1].index
+        : currentFrame;
+      return (lastIndex + 1) % getNumImages();
+    }
+
+    function pumpPlaybackQueue(generation) {
+      if (!playing || generation !== playbackGeneration) return;
+      try {
+        // Rendering happens ahead of playback, so the animation callback only
+        // has to copy an already-complete image onto the visible canvas.
+        while (playbackFrameQueue.length < FRAME_LOOKAHEAD) {
+          var imageIdx = nextQueuedIndex();
+          playbackFrameQueue.push(makePreparedFrame(imageIdx));
+        }
+      } catch (err) {
+        stopPlayback();
+        renderCanvasMessage(canvas, 'Error: ' + (err.message || err));
+      }
+    }
+
+    function schedulePlaybackPump() {
+      if (playbackPumpTimer !== null) return;
+      var generation = playbackGeneration;
+      playbackPumpTimer = setTimeout(function() {
+        playbackPumpTimer = null;
+        pumpPlaybackQueue(generation);
+      }, 0);
+    }
+
+    function paintPreparedFrame(prepared) {
+      ensureCanvasSize(canvas, fixedSize.w, fixedSize.h);
+      var ctx = canvas.getContext('2d');
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(prepared.canvas, 0, 0);
+      updateFrameUi(prepared.index);
+    }
+
+    function playbackTick(now) {
+      if (!playing) return;
+      playTimer = requestAnimationFrame(playbackTick);
+      if (now < nextFrameAt) return;
+
+      var prepared = playbackFrameQueue.shift();
+      if (!prepared) {
+        nextFrameAt = now + 1000 / fps;
+        schedulePlaybackPump();
+        return;
+      }
+
+      var previousFrame = currentFrame;
+      currentFrame = prepared.index;
+      if (previousFrame === getNumImages() - 1 && currentFrame === 0) {
         loopCount++;
         loopBadge.textContent = 'Loop ' + loopCount;
       }
-      renderFrame(currentFrame);
+      paintPreparedFrame(prepared);
+      nextFrameAt += 1000 / fps;
+      // Do not burst through overdue frames after a throttled/backgrounded
+      // callback. Every QR must remain visible for a complete frame interval.
+      if (now >= nextFrameAt) nextFrameAt = now + 1000 / fps;
+      schedulePlaybackPump();
     }
 
     function startPlayback() {
@@ -816,26 +1045,33 @@
       playing = true;
       btnPlay.disabled = true;
       btnPause.disabled = false;
-      intervalId = setInterval(nextFrame, 1000 / fps);
+      playbackGeneration++;
+      playbackFrameQueue = [];
+      pumpPlaybackQueue(playbackGeneration);
+      nextFrameAt = performance.now() + 1000 / fps;
+      playTimer = requestAnimationFrame(playbackTick);
     }
 
     function stopPlayback() {
       playing = false;
       btnPlay.disabled = false;
       btnPause.disabled = true;
-      if (intervalId) { clearInterval(intervalId); intervalId = null; }
+      playbackGeneration++;
+      playbackFrameQueue = [];
+      if (playTimer !== null) { cancelAnimationFrame(playTimer); playTimer = null; }
+      if (playbackPumpTimer !== null) { clearTimeout(playbackPumpTimer); playbackPumpTimer = null; }
     }
 
     btnPlay.addEventListener('click', startPlayback);
     btnPause.addEventListener('click', stopPlayback);
     btnNext.addEventListener('click', function() {
       stopPlayback();
-      currentFrame = (currentFrame + 1) % chunks.length;
+      currentFrame = (currentFrame + 1) % getNumImages();
       renderFrame(currentFrame);
     });
     btnPrev.addEventListener('click', function() {
       stopPlayback();
-      currentFrame = (currentFrame - 1 + chunks.length) % chunks.length;
+      currentFrame = (currentFrame - 1 + getNumImages()) % getNumImages();
       renderFrame(currentFrame);
     });
     btnReset.addEventListener('click', function() {
@@ -846,11 +1082,11 @@
       renderFrame(0);
     });
     fpsSlider.addEventListener('input', function(e) {
+      markCustomProfile();
       fps = parseInt(e.target.value);
       fpsVal.textContent = fps;
       if (playing) {
-        clearInterval(intervalId);
-        intervalId = setInterval(nextFrame, 1000 / fps);
+        nextFrameAt = performance.now() + 1000 / fps;
       }
     });
 
@@ -925,22 +1161,24 @@
         return output;
       }
 
-      function encode(frames, width, height, delayMs, loops) {
+      function* encode(frames, width, height, delayMs, loops) {
         var buf = [];
 
         writeString(buf, 'GIF89a');
         writeShort(buf, width);
         writeShort(buf, height);
-        writeByte(buf, 0x80);
-        writeByte(buf, 0);
+        // 0x82: GCT present, size field = 2 → 2^(2+1) = 8 colours. Background = 7 (white).
+        writeByte(buf, 0x82);
+        writeByte(buf, 7);
         writeByte(buf, 0);
 
-        writeByte(buf, 0xff);
-        writeByte(buf, 0xff);
-        writeByte(buf, 0xff);
-        writeByte(buf, 0x00);
-        writeByte(buf, 0x00);
-        writeByte(buf, 0x00);
+        // Palette index = R_light | (G_light << 1) | (B_light << 2)
+        // giving: 0=black 1=red 2=green 3=yellow 4=blue 5=magenta 6=cyan 7=white
+        var gifPalette = [
+          0,0,0,       255,0,0,   0,255,0,   255,255,0,
+          0,0,255,     255,0,255, 0,255,255, 255,255,255
+        ];
+        for (var pc = 0; pc < gifPalette.length; pc++) writeByte(buf, gifPalette[pc]);
 
         writeByte(buf, 0x21);
         writeByte(buf, 0xff);
@@ -951,7 +1189,7 @@
         writeShort(buf, loops);
         writeByte(buf, 0);
 
-        var minCodeSize = 2;
+        var minCodeSize = 3;
 
         for (var f = 0; f < frames.length; f++) {
           var framePixels = frames[f];
@@ -983,6 +1221,8 @@
             }
           }
           writeByte(buf, 0);
+
+          if ((f + 1) % 20 === 0) yield;
         }
 
         writeByte(buf, 0x3b);
@@ -990,11 +1230,120 @@
         return new Uint8Array(buf);
       }
 
+      async function encodeAsync(frames, width, height, delayMs, loops) {
+        var gen = encode(frames, width, height, delayMs, loops);
+        var step;
+        while (!(step = gen.next()).done) {
+          await new Promise(function(r) { setTimeout(r, 0); });
+        }
+        return step.value;
+      }
+
+      return { encode: encodeAsync };
+    })();
+
+    var SimpleApngEncoder = (function() {
+      var crcTable = null;
+
+      function getCrcTable() {
+        if (crcTable) return crcTable;
+        crcTable = new Uint32Array(256);
+        for (var n = 0; n < 256; n++) {
+          var c = n;
+          for (var k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+          crcTable[n] = c >>> 0;
+        }
+        return crcTable;
+      }
+
+      function uint32(value) {
+        return new Uint8Array([(value >>> 24) & 255, (value >>> 16) & 255,
+          (value >>> 8) & 255, value & 255]);
+      }
+
+      function concat(parts) {
+        var length = 0;
+        for (var i = 0; i < parts.length; i++) length += parts[i].length;
+        var out = new Uint8Array(length);
+        var offset = 0;
+        for (var p = 0; p < parts.length; p++) { out.set(parts[p], offset); offset += parts[p].length; }
+        return out;
+      }
+
+      function chunk(type, data) {
+        var typeBytes = new Uint8Array(4);
+        for (var i = 0; i < 4; i++) typeBytes[i] = type.charCodeAt(i);
+        var crcInput = concat([typeBytes, data]);
+        var crc = 0xffffffff;
+        var table = getCrcTable();
+        for (var j = 0; j < crcInput.length; j++) crc = table[(crc ^ crcInput[j]) & 255] ^ (crc >>> 8);
+        return concat([uint32(data.length), typeBytes, data, uint32((crc ^ 0xffffffff) >>> 0)]);
+      }
+
+      function packAndFilter(pixels, width, height, bitDepth) {
+        var rowBytes = Math.ceil(width * bitDepth / 8);
+        var out = new Uint8Array((rowBytes + 1) * height);
+        var previous = new Uint8Array(rowBytes);
+        var raw = new Uint8Array(rowBytes);
+        var sub = new Uint8Array(rowBytes);
+        var up = new Uint8Array(rowBytes);
+        var outputOffset = 0;
+        for (var y = 0; y < height; y++) {
+          raw.fill(0);
+          var pixelOffset = y * width;
+          for (var x = 0; x < width; x++) {
+            var value = pixels[pixelOffset + x];
+            if (bitDepth === 1) raw[x >> 3] |= (value & 1) << (7 - (x & 7));
+            else raw[x >> 1] |= (value & 15) << ((x & 1) ? 0 : 4);
+          }
+          var noneScore = 0, subScore = 0, upScore = 0;
+          for (var b = 0; b < rowBytes; b++) {
+            sub[b] = (raw[b] - (b ? raw[b - 1] : 0)) & 255;
+            up[b] = (raw[b] - previous[b]) & 255;
+            noneScore += Math.min(raw[b], 256 - raw[b]);
+            subScore += Math.min(sub[b], 256 - sub[b]);
+            upScore += Math.min(up[b], 256 - up[b]);
+          }
+          var filter = noneScore <= subScore && noneScore <= upScore ? 0 : (subScore <= upScore ? 1 : 2);
+          out[outputOffset++] = filter;
+          out.set(filter === 0 ? raw : (filter === 1 ? sub : up), outputOffset);
+          outputOffset += rowBytes;
+          previous.set(raw);
+        }
+        return out;
+      }
+
+      async function encode(frames, width, height, delayMs, monochrome) {
+        var bitDepth = monochrome ? 1 : 4;
+        var palette = monochrome
+          ? new Uint8Array([0, 0, 0, 255, 255, 255])
+          : new Uint8Array([0,0,0, 255,0,0, 0,255,0, 255,255,0,
+              0,0,255, 255,0,255, 0,255,255, 255,255,255]);
+        var ihdr = concat([uint32(width), uint32(height), new Uint8Array([bitDepth, 3, 0, 0, 0])]);
+        var parts = [new Uint8Array([137,80,78,71,13,10,26,10]), chunk('IHDR', ihdr),
+          chunk('PLTE', palette), chunk('acTL', concat([uint32(frames.length), uint32(1)]))];
+        var sequence = 0;
+        var delay = Math.max(1, Math.min(65535, Math.round(delayMs)));
+
+        for (var f = 0; f < frames.length; f++) {
+          var control = concat([uint32(sequence++), uint32(width), uint32(height), uint32(0), uint32(0),
+            new Uint8Array([(delay >>> 8) & 255, delay & 255, 0x03, 0xe8, 0, 0])]);
+          parts.push(chunk('fcTL', control));
+          var compressed = pako.deflate(packAndFilter(frames[f], width, height, bitDepth), { level: 9 });
+          if (f === 0) parts.push(chunk('IDAT', compressed));
+          else parts.push(chunk('fdAT', concat([uint32(sequence++), compressed])));
+          if ((f + 1) % 10 === 0) await new Promise(function(resolve) { setTimeout(resolve, 0); });
+        }
+        parts.push(chunk('IEND', new Uint8Array(0)));
+        return concat(parts);
+      }
+
       return { encode: encode };
     })();
 
-    btnGif.addEventListener('click', function() {
+    btnGif.addEventListener('click', async function() {
       if (chunks.length === 0) return;
+      fixedSize = calcFixedSize(chunks);
 
       btnGif.disabled = true;
       gifStatus.classList.remove('hidden');
@@ -1002,7 +1351,8 @@
 
       var loops = parseInt(gifLoopsInput.value) || 2;
       var delay = parseInt(gifDelayInput.value) || 400;
-      var totalFrames = chunks.length * loops;
+      var numImages = getNumImages();
+      var totalFrames = numImages * loops;
       var gw = fixedSize.w;
       var gh = fixedSize.h;
 
@@ -1014,44 +1364,132 @@
       var frames = [];
 
       for (var loop = 0; loop < loops; loop++) {
-        for (var i = 0; i < chunks.length; i++) {
-          var payload = JSON.stringify(chunks[i]);
-          drawQrToCanvas(tempCanvas, payload, gw, gh);
+        for (var i = 0; i < numImages; i++) {
+          try {
+            drawCurrentModeFrame(tempCanvas, i, gw, gh);
+          } catch (err) {
+            gifStatus.textContent = 'Error rendering frame ' + (i + 1) + ': ' + (err.message || err);
+            btnGif.disabled = false;
+            return;
+          }
           var imgData = ctx.getImageData(0, 0, gw, gh);
           var pixels = new Uint8Array(gw * gh);
           for (var p = 0; p < pixels.length; p++) {
-            pixels[p] = (imgData.data[p * 4] < 128) ? 1 : 0;
+            var ri = imgData.data[p * 4] >= 128 ? 1 : 0;
+            var gi = imgData.data[p * 4 + 1] >= 128 ? 1 : 0;
+            var bi = imgData.data[p * 4 + 2] >= 128 ? 1 : 0;
+            pixels[p] = ri | (gi << 1) | (bi << 2);
           }
           frames.push(pixels);
+
+          if (frames.length % 20 === 0) {
+            gifStatus.textContent = 'Captured ' + frames.length + '/' + totalFrames + ' frames...';
+            await new Promise(function(r) { setTimeout(r, 0); });
+          }
         }
-        gifStatus.textContent = 'Captured ' + frames.length + '/' + totalFrames + ' frames...';
       }
 
       gifStatus.textContent = 'Encoding GIF (' + frames.length + ' frames)...';
+      await new Promise(function(r) { setTimeout(r, 0); });
 
-      setTimeout(function() {
-        try {
-          var gifBytes = SimpleGifEncoder.encode(frames, gw, gh, delay, loops);
-          var blob = new Blob([gifBytes], { type: 'image/gif' });
-          var url = URL.createObjectURL(blob);
-          var a = document.createElement('a');
-          a.href = url;
-          var baseName = chunks[0].name || 'file';
-          a.download = baseName + '.qr.gif';
-          a.click();
-          URL.revokeObjectURL(url);
+      try {
+        var gifBytes = await SimpleGifEncoder.encode(frames, gw, gh, delay, loops);
+        var blob = new Blob([gifBytes], { type: 'image/gif' });
+        var url = URL.createObjectURL(blob);
+        var a = document.createElement('a');
+        a.href = url;
+        var baseName = chunks[0].name || 'file';
+        a.download = baseName + (qrColorMode === 'color' ? '.qr.color.gif' : '.qr.bw.gif');
+        a.click();
+        URL.revokeObjectURL(url);
 
-          gifStatus.textContent = 'Done! GIF saved (' + formatSize(blob.size) + ', ' + frames.length + ' frames)';
-        } catch (err) {
-          gifStatus.textContent = 'Error: ' + err.message;
-          console.error(err);
+        gifStatus.textContent = 'Done! GIF saved (' + formatSize(blob.size) + ', ' + frames.length + ' frames)';
+      } catch (err) {
+        gifStatus.textContent = 'Error: ' + err.message;
+        console.error(err);
+      }
+      btnGif.disabled = false;
+    });
+
+    btnApng.addEventListener('click', async function() {
+      if (chunks.length === 0) return;
+      fixedSize = calcFixedSize(chunks);
+      if (fixedSize.error) {
+        apngStatus.classList.remove('hidden');
+        apngStatus.textContent = fixedSize.error;
+        return;
+      }
+
+      btnApng.disabled = true;
+      apngStatus.classList.remove('hidden');
+      apngStatus.textContent = 'Generating indexed frames...';
+
+      var loops = parseInt(gifLoopsInput.value) || 1;
+      var delay = parseInt(gifDelayInput.value) || 400;
+      var numImages = getNumImages();
+      var totalFrames = numImages * loops;
+      var aw = fixedSize.w, ah = fixedSize.h;
+      var monochrome = qrColorMode !== 'color';
+      var tempCanvas = document.createElement('canvas');
+      tempCanvas.width = aw; tempCanvas.height = ah;
+      var ctx = tempCanvas.getContext('2d', { willReadFrequently: true });
+      var frames = [];
+
+      for (var loop = 0; loop < loops; loop++) {
+        for (var i = 0; i < numImages; i++) {
+          try { drawCurrentModeFrame(tempCanvas, i, aw, ah); }
+          catch (err) {
+            apngStatus.textContent = 'Error rendering frame ' + (i + 1) + ': ' + (err.message || err);
+            btnApng.disabled = false;
+            return;
+          }
+          var rgba = ctx.getImageData(0, 0, aw, ah).data;
+          var pixels = new Uint8Array(aw * ah);
+          for (var p = 0; p < pixels.length; p++) {
+            var red = rgba[p * 4] >= 128 ? 1 : 0;
+            if (monochrome) pixels[p] = red;
+            else {
+              var green = rgba[p * 4 + 1] >= 128 ? 1 : 0;
+              var blue = rgba[p * 4 + 2] >= 128 ? 1 : 0;
+              pixels[p] = red | (green << 1) | (blue << 2);
+            }
+          }
+          frames.push(pixels);
+          if (frames.length % 20 === 0) {
+            apngStatus.textContent = 'Captured ' + frames.length + '/' + totalFrames + ' frames...';
+            await new Promise(function(resolve) { setTimeout(resolve, 0); });
+          }
         }
-        btnGif.disabled = false;
-      }, 50);
+      }
+
+      apngStatus.textContent = 'Encoding APNG (' + frames.length + ' frames)...';
+      await new Promise(function(resolve) { setTimeout(resolve, 0); });
+      try {
+        var apngBytes = await SimpleApngEncoder.encode(frames, aw, ah, delay, monochrome);
+        var blob = new Blob([apngBytes], { type: 'image/apng' });
+        var url = URL.createObjectURL(blob);
+        var anchor = document.createElement('a');
+        anchor.href = url;
+        var baseName = chunks[0].name || 'file';
+        anchor.download = baseName + (monochrome ? '.qr.bw.apng' : '.qr.color.apng');
+        anchor.click();
+        URL.revokeObjectURL(url);
+        apngStatus.textContent = 'Done! APNG saved (' + formatSize(blob.size) + ', ' + frames.length + ' frames)';
+      } catch (err) {
+        apngStatus.textContent = 'Error: ' + err.message;
+        console.error(err);
+      }
+      btnApng.disabled = false;
     });
 
     btnVideo.addEventListener('click', function() {
       if (chunks.length === 0) return;
+      fixedSize = calcFixedSize(chunks);
+      if (fixedSize.error) {
+        videoStatus.classList.remove('hidden');
+        videoStatus.textContent = fixedSize.error;
+        return;
+      }
 
       var mimeType = '';
       var ext = '';
@@ -1070,7 +1508,8 @@
       }
 
       if (!mimeType) {
-        alert('Your browser does not support video recording. Try Chrome or Edge.');
+        videoStatus.classList.remove('hidden');
+        videoStatus.textContent = 'Your browser does not support video recording. Try Chrome or Edge.';
         return;
       }
 
@@ -1081,7 +1520,8 @@
       var delay = parseInt(gifDelayInput.value) || 400;
       var gw = fixedSize.w;
       var gh = fixedSize.h;
-      var totalFrames = chunks.length * loops;
+      var numImages = getNumImages();
+      var totalFrames = numImages * loops;
 
       var recCanvas = document.createElement('canvas');
       recCanvas.width = gw;
@@ -1103,7 +1543,7 @@
         var a = document.createElement('a');
         a.href = url;
         var baseName = chunks[0].name || 'file';
-        a.download = baseName + '.qr.' + ext;
+        a.download = baseName + (qrColorMode === 'color' ? '.qr.color.' : '.qr.bw.') + ext;
         a.click();
         URL.revokeObjectURL(url);
 
@@ -1116,8 +1556,8 @@
 
       var frameQueue = [];
       for (var loop = 0; loop < loops; loop++) {
-        for (var i = 0; i < chunks.length; i++) {
-          frameQueue.push(chunks[i]);
+        for (var i = 0; i < numImages; i++) {
+          frameQueue.push(i);
         }
       }
 
@@ -1128,8 +1568,8 @@
           return;
         }
 
-        var payload = JSON.stringify(frameQueue[qi]);
-        drawQrToCanvas(recCanvas, payload, gw, gh);
+        var imgIdx = frameQueue[qi];
+        drawCurrentModeFrame(recCanvas, imgIdx, gw, gh);
 
         if (track.requestFrame) {
           track.requestFrame();

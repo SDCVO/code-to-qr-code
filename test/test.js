@@ -4,10 +4,16 @@ const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
 const vm = require('vm');
+const qrcodeFactory = require('../encoder/qrcode.js');
+const jsQR = require('../decoder/jsQR.min.js');
+const pako = require('../encoder/pako.min.js');
 
 const rsPath = path.join(__dirname, '..', 'shared', 'reedsolomon.js');
 const rsCode = fs.readFileSync(rsPath, 'utf8');
 vm.runInThisContext(rsCode);
+const protocolV3Path = path.join(__dirname, '..', 'shared', 'protocol-v3.js');
+const protocolV3Code = fs.readFileSync(protocolV3Path, 'utf8');
+vm.runInThisContext(protocolV3Code);
 
 function strToBytes(s) {
   const b = new Uint8Array(s.length);
@@ -39,6 +45,171 @@ function simpleHash(bytes) {
   }
   return (h >>> 0).toString(16).padStart(8, '0');
 }
+
+describe('QR fixed mask generation', () => {
+  function makeFixedQr(payload) {
+    const qr = qrcodeFactory(10, 'M');
+    qr.addData(payload);
+    qr.make(4);
+    return qr;
+  }
+
+  function rasterizeChannels(qrs, scale = 5, margin = 4) {
+    const modules = qrs[0].getModuleCount();
+    const size = (modules + margin * 2) * scale;
+    const rgba = new Uint8ClampedArray(size * size * 4);
+    rgba.fill(255);
+    for (let row = 0; row < modules; row++) {
+      for (let col = 0; col < modules; col++) {
+        for (let y = 0; y < scale; y++) {
+          for (let x = 0; x < scale; x++) {
+            const pixel = (((row + margin) * scale + y) * size + (col + margin) * scale + x) * 4;
+            for (let channel = 0; channel < 3; channel++) {
+              rgba[pixel + channel] = qrs[channel].isDark(row, col) ? 0 : 255;
+            }
+            rgba[pixel + 3] = 255;
+          }
+        }
+      }
+    }
+    return { rgba, size };
+  }
+
+  function extractChannel(rgba, channel) {
+    const mono = new Uint8ClampedArray(rgba.length);
+    for (let pixel = 0; pixel < rgba.length; pixel += 4) {
+      const value = rgba[pixel + channel];
+      mono[pixel] = value;
+      mono[pixel + 1] = value;
+      mono[pixel + 2] = value;
+      mono[pixel + 3] = 255;
+    }
+    return mono;
+  }
+
+  it('supports an explicitly selected standards-compliant mask', () => {
+    const qr = qrcodeFactory(10, 'M');
+    qr.addData('fixed-mask-test');
+    qr.make(4);
+    assert.strictEqual(qr.getModuleCount(), 57);
+  });
+
+  it('still selects a mask automatically when none is supplied', () => {
+    const qr = qrcodeFactory(10, 'M');
+    qr.addData('automatic-mask-test');
+    qr.make();
+    assert.strictEqual(qr.getModuleCount(), 57);
+  });
+
+  it('rejects invalid explicit masks', () => {
+    const qr = qrcodeFactory(10, 'M');
+    qr.addData('invalid-mask-test');
+    assert.throws(() => qr.make(8), /bad maskPattern/);
+  });
+
+  it('round-trips all three fixed-mask RGB channels through jsQR', () => {
+    const payloads = ['red channel payload', 'green channel payload', 'blue channel payload'];
+    const { rgba, size } = rasterizeChannels(payloads.map(makeFixedQr));
+    const decoded = payloads.map((_, channel) => {
+      const result = jsQR(extractChannel(rgba, channel), size, size, { inversionAttempts: 'attemptBoth' });
+      return result && result.data;
+    });
+    assert.deepStrictEqual(decoded, payloads);
+  });
+
+  it('round-trips a fixed-mask monochrome raster through jsQR', () => {
+    const payload = 'monochrome fixed-mask payload';
+    const qr = makeFixedQr(payload);
+    const { rgba, size } = rasterizeChannels([qr, qr, qr]);
+    const decoded = jsQR(rgba, size, size, { inversionAttempts: 'attemptBoth' });
+    assert.ok(decoded);
+    assert.strictEqual(decoded.data, payload);
+  });
+
+  it('decodes RGB camera frames through the worker entry point', () => {
+    const payloads = ['worker red', 'worker green', 'worker blue'];
+    const { rgba, size } = rasterizeChannels(payloads.map(makeFixedQr));
+    let response = null;
+    const workerContext = {
+      jsQR,
+      importScripts: () => {},
+      self: { jsQR, postMessage: message => { response = message; } },
+      Uint8ClampedArray,
+      Uint32Array,
+      Math,
+      isFinite
+    };
+    const workerCode = fs.readFileSync(path.join(__dirname, '..', 'decoder', 'qr-worker.js'), 'utf8');
+    vm.runInNewContext(workerCode, workerContext);
+    assert.strictEqual(response.ready, true);
+    response = null;
+    workerContext.self.onmessage({
+      data: {
+        id: 7,
+        generation: 3,
+        buffer: rgba.buffer,
+        width: size,
+        height: size,
+        mode: 'color',
+        knownMono: false
+      }
+    });
+
+    assert.ok(response);
+    assert.strictEqual(response.id, 7);
+    assert.strictEqual(response.generation, 3);
+    assert.strictEqual(response.results.some(result => result.channel === 'direct'), false);
+    const byChannel = Object.fromEntries(response.results.map(result => [result.channel, result.data]));
+    assert.strictEqual(byChannel.red, payloads[0]);
+    assert.strictEqual(byChannel.green, payloads[1]);
+    assert.strictEqual(byChannel.blue, payloads[2]);
+  });
+});
+
+describe('Indexed APNG export', () => {
+  function loadIife(file, variableName) {
+    const html = fs.readFileSync(file, 'utf8');
+    const marker = `var ${variableName} = (function() {`;
+    const start = html.indexOf(marker);
+    assert.ok(start >= 0, `${variableName} start not found`);
+    const end = html.indexOf('\n    })();', start);
+    assert.ok(end >= 0, `${variableName} end not found`);
+    const source = html.slice(start, end + '\n    })();'.length);
+    const context = { pako, Uint8Array, Uint8ClampedArray, Uint32Array, Math, Promise, setTimeout };
+    vm.runInNewContext(source, context);
+    return context[variableName];
+  }
+
+  it('round-trips indexed color and monochrome animation frames', async () => {
+    const encoder = loadIife(path.join(__dirname, '..', 'encoder', 'index.html'), 'SimpleApngEncoder');
+    const parser = loadIife(path.join(__dirname, '..', 'decoder', 'index.html'), 'ApngParser');
+    const width = 19, height = 13;
+
+    for (const monochrome of [false, true]) {
+      const limit = monochrome ? 2 : 8;
+      const frames = [0, 1, 2].map(offset => {
+        const pixels = new Uint8Array(width * height);
+        for (let i = 0; i < pixels.length; i++) pixels[i] = (i + offset) % limit;
+        return pixels;
+      });
+      const bytes = await encoder.encode(frames, width, height, 120, monochrome);
+      assert.deepStrictEqual(Array.from(bytes.subarray(0, 8)), [137, 80, 78, 71, 13, 10, 26, 10]);
+      const animation = parser.parse(bytes);
+      assert.ok(animation);
+      assert.strictEqual(animation.frames.length, frames.length);
+      for (let f = 0; f < frames.length; f++) {
+        const rgba = parser.inflateFrame(animation.frames[f], animation.palette, animation.bitDepth);
+        for (let i = 0; i < frames[f].length; i++) {
+          const paletteOffset = frames[f][i] * 3;
+          assert.strictEqual(rgba[i * 4], animation.palette[paletteOffset]);
+          assert.strictEqual(rgba[i * 4 + 1], animation.palette[paletteOffset + 1]);
+          assert.strictEqual(rgba[i * 4 + 2], animation.palette[paletteOffset + 2]);
+          assert.strictEqual(rgba[i * 4 + 3], 255);
+        }
+      }
+    }
+  });
+});
 
 describe('GF(256) arithmetic', () => {
   it('mul(a,0) = 0', () => {
@@ -264,6 +435,120 @@ describe('FNV-1a hash', () => {
   it('empty input produces valid hash', () => {
     const hash = simpleHash(Buffer.alloc(0));
     assert.match(hash, /^[0-9a-f]{8}$/);
+  });
+});
+
+describe('Protocol v4 striped binary framing', () => {
+  it('round-trips binary payload without base64 expansion', () => {
+    const data = new Uint8Array(1024);
+    for (let i = 0; i < data.length; i++) data[i] = i & 0xff;
+
+    const frames = QrProtocolV3.buildFrames(data, {
+      name: 'binary.bin',
+      hash: '1234abcd',
+      originalSize: data.length,
+      chunkBodySize: 500,
+      gz: false,
+      zip: false,
+      rsParity: 0
+    });
+
+    assert.strictEqual(frames[0].v, 4);
+    assert.ok(frames.length > 1);
+    assert.ok(!('text' in frames[0]));
+    assert.strictEqual(frames[0].bytes[0], 0x51);
+    assert.strictEqual(frames[0].bytes[1], 0x34);
+    assert.ok(frames[0].bytes.length < 500 + 64);
+
+    const decoded = {};
+    frames.forEach(frame => {
+      const parsed = QrProtocolV3.decodeFrame(frame.bytes);
+      decoded[parsed.i] = parsed;
+    });
+
+    const assembled = QrProtocolV3.assembleStripedData(decoded);
+    assert.strictEqual(assembled.meta.name, 'binary.bin');
+    assert.strictEqual(assembled.meta.hash, '1234abcd');
+    assert.deepStrictEqual(Buffer.from(assembled.bytes), Buffer.from(data));
+  });
+
+  it('recovers losses independently across multiple stripes', () => {
+    const data = Buffer.from('hello v4 striped reed-solomon recovery '.repeat(700));
+    const frames = QrProtocolV3.buildFrames(data, {
+      name: 'note.txt',
+      hash: 'a1b2c3d4',
+      originalSize: data.length,
+      chunkBodySize: 300,
+      gz: false,
+      zip: false,
+      rsParity: 8
+    });
+
+    const parsed = {};
+    const droppedPerStripe = {};
+    frames.forEach(frame => {
+      const dropLimit = Math.min(2, frame.d);
+      const dropped = droppedPerStripe[frame.s] || 0;
+      if (frame.j < frame.d && dropped < dropLimit) {
+        droppedPerStripe[frame.s] = dropped + 1;
+      } else {
+        parsed[frame.i] = QrProtocolV3.decodeFrame(frame.bytes);
+      }
+    });
+
+    assert.ok(frames[0].g > 1);
+    assert.strictEqual(QrProtocolV3.canRecoverStriped(parsed), true);
+    const assembled = QrProtocolV3.assembleStripedData(parsed);
+    assert.ok(assembled);
+    assert.strictEqual(assembled.recovered, true);
+    assert.strictEqual(assembled.meta.name, 'note.txt');
+    assert.strictEqual(assembled.meta.hash, 'a1b2c3d4');
+    assert.deepStrictEqual(Buffer.from(assembled.bytes), Buffer.from(data));
+  });
+
+  it('does not claim recovery when one stripe has too many losses', () => {
+    const data = Buffer.from('stripe loss boundary '.repeat(700));
+    const frames = QrProtocolV3.buildFrames(data, {
+      name: 'boundary.txt',
+      hash: 'deadbeef',
+      originalSize: data.length,
+      chunkBodySize: 200,
+      gz: false,
+      zip: false,
+      rsParity: 4
+    });
+
+    const parsed = {};
+    frames.forEach(frame => {
+      // A full stripe has four parity shards. Losing five shards in just one
+      // stripe must remain incomplete even if every other stripe is intact.
+      if (frame.s === 0 && frame.j < 5) return;
+      parsed[frame.i] = QrProtocolV3.decodeFrame(frame.bytes);
+    });
+
+    assert.strictEqual(QrProtocolV3.canRecoverStriped(parsed), false);
+    assert.strictEqual(QrProtocolV3.assembleStripedData(parsed), null);
+  });
+
+  it('preserves monochrome transfer flag on every v4 frame', () => {
+    const data = Buffer.from('black and white transfer mode');
+    const frames = QrProtocolV3.buildFrames(data, {
+      name: 'mono.txt',
+      hash: '01020304',
+      originalSize: data.length,
+      chunkBodySize: 10,
+      gz: false,
+      zip: false,
+      mono: true,
+      rsParity: 2
+    });
+
+    assert.ok(frames.length > 1);
+    frames.forEach(frame => {
+      assert.strictEqual(frame.mono, true);
+      const parsed = QrProtocolV3.decodeFrame(frame.bytes);
+      assert.strictEqual(parsed.mono, true);
+    });
   });
 });
 
@@ -507,7 +792,7 @@ describe('Server path traversal protection', () => {
 
 describe('GIF parser bounds checking', () => {
   const gifParserCode = fs.readFileSync(path.join(__dirname, '..', 'decoder', 'index.html'), 'utf8');
-  const match = gifParserCode.match(/var GifParser = \(function\(\) \{([\s\S]*?)return \{ parseFrames: parseFrames \};\n\s*\}\)\(\);/);
+  const match = gifParserCode.match(/var GifParser = \(function\(\) \{([\s\S]*?)return \{ parseFrames: parseFrames(?:, parseFramesGen: parseFramesGen)? \};\n\s*\}\)\(\);/);
   assert.ok(match, 'GifParser not found in decoder');
   const GifParser = vm.runInThisContext('(function() { ' + match[1] + '; return { parseFrames: parseFrames }; })()');
 

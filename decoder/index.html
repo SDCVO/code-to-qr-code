@@ -8,6 +8,7 @@
   <script src="pako.min.js"></script>
   <script src="jszip.min.js"></script>
   <script src="reedsolomon.js"></script>
+  <script src="../shared/protocol-v3.js"></script>
   <style>
     :root {
       --bg: #1e1e2e;
@@ -248,6 +249,14 @@
   <div class="card" id="camera-card">
     <h2>Decode with Camera</h2>
     <p class="card-desc">Point your camera at animated QR codes to decode in real-time.</p>
+    <div style="display:flex;gap:8px;align-items:center;justify-content:center;flex-wrap:wrap;margin-bottom:12px;">
+      <label style="font-size:0.9em;color:var(--text-dim);">Mode:</label>
+      <select id="decode-mode" style="padding:6px 10px;font-size:0.9em;background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:4px;">
+        <option value="auto" selected>Auto</option>
+        <option value="bw">Black & white</option>
+        <option value="color">Color RGB</option>
+      </select>
+    </div>
     <div class="actions">
       <button id="btn-camera-start">Start Camera</button>
       <button id="btn-camera-switch" class="secondary hidden">Switch Camera</button>
@@ -259,10 +268,16 @@
       <div class="camera-overlay">
         <span class="badge" id="camera-scanner-badge">jsQR</span>
         <span class="badge" id="camera-fps-badge">-- fps</span>
+        <span class="badge" id="camera-qr-rate-badge">-- new/s</span>
         <span class="badge" id="camera-chunks-badge">0 chunks</span>
       </div>
     </div>
+    <div class="status-text hidden" id="camera-channel-ranking" style="text-align:center;">
+      Best channels: <span class="badge badge-info" id="camera-channel-code">--</span>
+      <span id="camera-channel-counts"></span>
+    </div>
     <div class="status-text hidden" id="camera-status">Starting camera...</div>
+    <div class="status-text hidden" id="camera-diagnostics"></div>
     <div class="chunk-grid hidden" id="camera-chunk-grid"></div>
     <div class="progress-bar hidden"><div class="progress-fill" id="camera-progress"></div></div>
     <div class="preview-section hidden" id="camera-preview-section">
@@ -274,11 +289,11 @@
   <div class="divider"><span>or upload a file</span></div>
 
   <div class="card">
-    <h2>Upload Video or GIF</h2>
+    <h2>Upload Video, GIF, or APNG</h2>
     <div class="upload-zone" id="drop-zone">
-      <div>Drop video/GIF file here or click to browse</div>
-      <p>Supports MP4, WebM, MOV, GIF</p>
-      <input type="file" id="file-input" accept="video/*,image/gif">
+      <div>Drop video or animated image here, or click to browse</div>
+      <p>Supports MP4, WebM, MOV, GIF, APNG</p>
+      <input type="file" id="file-input" accept="video/*,image/gif,image/apng,image/png,.apng">
     </div>
     <video id="video-preview" class="video-preview hidden" controls muted></video>
     <img id="gif-preview" class="video-preview hidden" alt="GIF preview">
@@ -309,6 +324,7 @@
     <div class="result-area">
       <pre class="result-code" id="result-code"></pre>
     </div>
+    <div class="meta-row hidden" id="transfer-metrics" style="margin-top:16px;"></div>
     <div class="hidden" id="zip-browser" style="margin-top:12px;">
       <h3 style="font-size:0.95em;margin-bottom:8px;">Files in archive <span class="badge badge-info" id="zip-count"></span></h3>
       <div id="zip-file-list" style="max-height:250px;overflow-y:auto;font-size:0.85em;"></div>
@@ -332,11 +348,17 @@
     var cameraChunkGrid = document.getElementById('camera-chunk-grid');
     var cameraProgress = document.getElementById('camera-progress');
     var cameraFpsBadge = document.getElementById('camera-fps-badge');
+    var cameraQrRateBadge = document.getElementById('camera-qr-rate-badge');
     var cameraChunksBadge = document.getElementById('camera-chunks-badge');
     var cameraScannerBadge = document.getElementById('camera-scanner-badge');
     var cameraPreviewSection = document.getElementById('camera-preview-section');
     var cameraPreviewBadge = document.getElementById('camera-preview-badge');
     var cameraPreviewCode = document.getElementById('camera-preview-code');
+    var cameraDiagnostics = document.getElementById('camera-diagnostics');
+    var cameraChannelRanking = document.getElementById('camera-channel-ranking');
+    var cameraChannelCode = document.getElementById('camera-channel-code');
+    var cameraChannelCounts = document.getElementById('camera-channel-counts');
+    var decodeModeSelect = document.getElementById('decode-mode');
 
     var dropZone = document.getElementById('drop-zone');
     var fileInput = document.getElementById('file-input');
@@ -357,11 +379,13 @@
     var resultBadge = document.getElementById('result-badge');
     var resultMeta = document.getElementById('result-meta');
     var resultCode = document.getElementById('result-code');
+    var transferMetrics = document.getElementById('transfer-metrics');
     var btnDownload = document.getElementById('btn-download');
     var btnCopy = document.getElementById('btn-copy');
 
     var videoFile = null;
     var isGif = false;
+    var isApng = false;
     var cancelling = false;
 
     var hasGetUserMedia = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
@@ -379,6 +403,263 @@
       btnCameraStart.disabled = true;
     }
 
+    function simpleHash(bytes) {
+      var h = 0x811c9dc5;
+      for (var i = 0; i < bytes.length; i++) {
+        h ^= bytes[i];
+        h = Math.imul(h, 0x01000193);
+      }
+      return (h >>> 0).toString(16).padStart(8, '0');
+    }
+
+    function verifyDecodedBytes(bytes, expectedHashValue, complete) {
+      if (!complete) {
+        resultBadge.textContent = 'INCOMPLETE';
+        resultBadge.className = 'badge badge-error';
+        return { ok: false, actual: null };
+      }
+      if (!expectedHashValue) {
+        resultBadge.textContent = 'COMPLETE';
+        resultBadge.className = 'badge badge-warning';
+        return { ok: true, actual: null };
+      }
+      var actual = simpleHash(bytes);
+      if (actual !== String(expectedHashValue).toLowerCase()) {
+        resultBadge.textContent = 'HASH MISMATCH';
+        resultBadge.className = 'badge badge-error';
+        return { ok: false, actual: actual };
+      }
+      resultBadge.textContent = 'VERIFIED';
+      resultBadge.className = 'badge badge-success';
+      return { ok: true, actual: actual };
+    }
+
+    function transferIsRecoverable(frameMap, total, k, enabled, version) {
+      var found = Object.keys(frameMap).length;
+      if (total && found >= total) return true;
+      if (!enabled) return false;
+      return version === 4 ? QrProtocolV3.canRecoverStriped(frameMap) : found >= k;
+    }
+
+    function renderTransferMetrics(startedAt, completedAt, byteLength, source) {
+      if (startedAt === null || completedAt === null || completedAt < startedAt) {
+        transferMetrics.classList.add('hidden');
+        transferMetrics.innerHTML = '';
+        return;
+      }
+      var seconds = Math.max(0.001, (completedAt - startedAt) / 1000);
+      var kilobytesPerSecond = byteLength / 1000 / seconds;
+      transferMetrics.innerHTML = '<span><strong>Transfer:</strong> ' + seconds.toFixed(2) + ' s</span>' +
+        '<span><strong>Throughput:</strong> ' + kilobytesPerSecond.toFixed(1) + ' KB/s</span>' +
+        '<span>' + escapeHtml(source) + '</span>';
+      transferMetrics.classList.remove('hidden');
+    }
+
+    function extractChannelImageData(imageData, ch) {
+      var d = imageData.data, n = imageData.width * imageData.height;
+      var out = new Uint8ClampedArray(n * 4);
+      for (var i = 0; i < n; i++) {
+        var v = d[i * 4 + ch];
+        out[i * 4] = v; out[i * 4 + 1] = v; out[i * 4 + 2] = v; out[i * 4 + 3] = 255;
+      }
+      return new ImageData(out, imageData.width, imageData.height);
+    }
+
+    var OTSU_REUSE_FRAMES = 10;
+    var OTSU_SAMPLE_STRIDE = 4;
+    var otsuCaches = {
+      redRect: createOtsuCache(), redCrop: createOtsuCache(),
+      blueRect: createOtsuCache(), blueCrop: createOtsuCache()
+    };
+
+    function createOtsuCache() {
+      return { valid: false, uses: 0, failures: 0, dark: 0, light: 255,
+        histogram: new Uint32Array(256), output: null };
+    }
+
+    function resetOtsuCaches() {
+      otsuCaches = {
+        redRect: createOtsuCache(), redCrop: createOtsuCache(),
+        blueRect: createOtsuCache(), blueCrop: createOtsuCache()
+      };
+    }
+
+    function channelOtsuCache(channel, kind) {
+      return otsuCaches[(channel === 0 ? 'red' : 'blue') + kind];
+    }
+
+    function recordOtsuResult(cache, succeeded) {
+      if (succeeded) cache.failures = 0;
+      else if (++cache.failures >= 2) { cache.valid = false; cache.uses = 0; }
+    }
+
+    function cropToLocation(imageData, location, pad) {
+      var corners = [location.topLeftCorner, location.topRightCorner,
+                     location.bottomRightCorner, location.bottomLeftCorner];
+      var xs = corners.map(function(c) { return c.x; });
+      var ys = corners.map(function(c) { return c.y; });
+      var x0 = Math.max(0, Math.floor(Math.min.apply(null, xs)) - pad);
+      var y0 = Math.max(0, Math.floor(Math.min.apply(null, ys)) - pad);
+      var x1 = Math.min(imageData.width,  Math.ceil(Math.max.apply(null, xs)) + pad);
+      var y1 = Math.min(imageData.height, Math.ceil(Math.max.apply(null, ys)) + pad);
+      var cw = x1 - x0, ch = y1 - y0;
+      var src = imageData.data, out = new Uint8ClampedArray(cw * ch * 4);
+      for (var row = 0; row < ch; row++) {
+        for (var col = 0; col < cw; col++) {
+          var si = ((y0 + row) * imageData.width + (x0 + col)) * 4;
+          var di = (row * cw + col) * 4;
+          out[di] = src[si]; out[di+1] = src[si+1]; out[di+2] = src[si+2]; out[di+3] = 255;
+        }
+      }
+      return new ImageData(out, cw, ch);
+    }
+
+    function otsuNormalize(imageData, channel, cache) {
+      var d = imageData.data, n = imageData.width * imageData.height;
+      cache = cache || createOtsuCache();
+      if (!cache.valid || cache.uses >= OTSU_REUSE_FRAMES) {
+        var hist = cache.histogram;
+        hist.fill(0);
+        var sampledCount = 0;
+        for (var i = 0; i < n; i += OTSU_SAMPLE_STRIDE) {
+          hist[d[i * 4 + channel]]++;
+          sampledCount++;
+        }
+
+        // Recalibration samples one pixel in four; normalization still uses every pixel.
+        var sumAll = 0;
+        for (var v = 0; v < 256; v++) sumAll += v * hist[v];
+        var sumB = 0, wB = 0, maxVar = 0, thresh = 128;
+        for (var t = 0; t < 256; t++) {
+          wB += hist[t]; if (wB === 0) continue;
+          var wF = sampledCount - wB; if (wF === 0) break;
+          sumB += t * hist[t];
+          var mB = sumB / wB, mF = (sumAll - sumB) / wF;
+          var bvar = wB * wF * (mB - mF) * (mB - mF);
+          if (bvar > maxVar) { maxVar = bvar; thresh = t; }
+        }
+
+        var darkSum = 0, darkCount = 0, lightSum = 0, lightCount = 0;
+        for (var value = 0; value < 256; value++) {
+          if (value <= thresh) { darkSum += value * hist[value]; darkCount += hist[value]; }
+          else { lightSum += value * hist[value]; lightCount += hist[value]; }
+        }
+        cache.dark = darkCount ? darkSum / darkCount : 0;
+        cache.light = lightCount ? lightSum / lightCount : 255;
+        cache.valid = true;
+        cache.uses = 0;
+      }
+      cache.uses++;
+      var range = cache.light - cache.dark || 1;
+
+      if (!cache.output || cache.output.length !== n * 4) cache.output = new Uint8ClampedArray(n * 4);
+      var out = cache.output;
+      for (var i = 0; i < n; i++) {
+        var normalized = Math.min(255, Math.max(0, Math.round((d[i * 4 + channel] - cache.dark) * 255 / range)));
+        out[i*4] = normalized; out[i*4+1] = normalized; out[i*4+2] = normalized; out[i*4+3] = 255;
+      }
+      return new ImageData(out, imageData.width, imageData.height);
+    }
+
+    function scanChannelWithHint(imageData, channel, location) {
+      var rectCache = channelOtsuCache(channel, 'Rect');
+      var rectified = rectifyChannelToLocation(imageData, channel, location, rectCache);
+      if (rectified) {
+        var rectCode = jsQR(rectified.data, rectified.width, rectified.height, { inversionAttempts: 'attemptBoth' });
+        recordOtsuResult(rectCache, !!rectCode);
+        if (rectCode) return rectCode;
+      }
+      var crop = cropToLocation(imageData, location, 20);
+      var cropCache = channelOtsuCache(channel, 'Crop');
+      var normalized = otsuNormalize(crop, channel, cropCache);
+      var cropCode = jsQR(normalized.data, normalized.width, normalized.height, { inversionAttempts: 'attemptBoth' });
+      recordOtsuResult(cropCache, !!cropCode);
+      return cropCode;
+    }
+
+    function dist(a, b) {
+      var dx = a.x - b.x, dy = a.y - b.y;
+      return Math.sqrt(dx * dx + dy * dy);
+    }
+
+    function rectifyChannelToLocation(imageData, channel, location, cache) {
+      if (!location) return null;
+      var tl = location.topLeftCorner, tr = location.topRightCorner;
+      var br = location.bottomRightCorner, bl = location.bottomLeftCorner;
+      var edge = Math.max(dist(tl, tr), dist(tr, br), dist(br, bl), dist(bl, tl));
+      var size = Math.max(120, Math.min(700, Math.round(edge)));
+      if (!isFinite(size) || size <= 0) return null;
+
+      var src = imageData.data;
+      var out = new Uint8ClampedArray(size * size * 4);
+      for (var y = 0; y < size; y++) {
+        var v = size === 1 ? 0 : y / (size - 1);
+        for (var x = 0; x < size; x++) {
+          var u = size === 1 ? 0 : x / (size - 1);
+          var sx = (1 - u) * (1 - v) * tl.x + u * (1 - v) * tr.x + u * v * br.x + (1 - u) * v * bl.x;
+          var sy = (1 - u) * (1 - v) * tl.y + u * (1 - v) * tr.y + u * v * br.y + (1 - u) * v * bl.y;
+          sx = Math.max(0, Math.min(imageData.width - 1, Math.round(sx)));
+          sy = Math.max(0, Math.min(imageData.height - 1, Math.round(sy)));
+          var si = (sy * imageData.width + sx) * 4;
+          var di = (y * size + x) * 4;
+          var val = src[si + channel];
+          out[di] = val; out[di + 1] = val; out[di + 2] = val; out[di + 3] = 255;
+        }
+      }
+      return otsuNormalize(new ImageData(out, size, size), 0, cache);
+    }
+
+    function decodedChunkExists(chunkMap, index, total) {
+      return (typeof total === 'number' && index >= total) || chunkMap[index] !== undefined;
+    }
+
+    function getDecodeMode() {
+      return decodeModeSelect ? decodeModeSelect.value : 'auto';
+    }
+
+    function isMonoDecodeMode() {
+      return getDecodeMode() === 'bw';
+    }
+
+    function scanRgbFrame(imageData, processFn, chunkMap, expectedTotalValue, knownMono, modeOverride) {
+      var mode = modeOverride || getDecodeMode();
+      var useFullImageOnly = knownMono || mode === 'bw';
+      if (mode !== 'color') {
+        var directCode = jsQR(imageData.data, imageData.width, imageData.height, { inversionAttempts: 'attemptBoth' });
+        if (directCode && (directCode.data || directCode.binaryData)) {
+          var directInfo = processFn(directCode.data || '', directCode.binaryData);
+          if (useFullImageOnly || (directInfo && directInfo.mono)) return;
+        }
+      }
+      if (useFullImageOnly) return;
+
+      var greenImg = extractChannelImageData(imageData, 1);
+      var greenCode = jsQR(greenImg.data, greenImg.width, greenImg.height, { inversionAttempts: 'attemptBoth' });
+      var loc = null;
+      var frameInfo = null;
+      if (greenCode) {
+        frameInfo = processFn(greenCode.data || '', greenCode.binaryData);
+        loc = greenCode.location;
+      }
+      if (frameInfo && frameInfo.mono) return;
+
+      var base = frameInfo && typeof frameInfo.i === 'number' ? Math.floor(frameInfo.i / 3) * 3 : null;
+      var channels = [0, 2];
+      for (var ci = 0; ci < channels.length; ci++) {
+        var ch = channels[ci];
+        var logicalIndex = base === null ? null : base + (ch === 0 ? 1 : 2);
+        if (logicalIndex !== null && decodedChunkExists(chunkMap, logicalIndex, expectedTotalValue)) continue;
+        var code = loc ? scanChannelWithHint(imageData, ch, loc) : (function() {
+          var chData = extractChannelImageData(imageData, ch);
+          return jsQR(chData.data, chData.width, chData.height, { inversionAttempts: 'attemptBoth' });
+        })();
+        if (code && (code.data || code.binaryData)) {
+          var nextInfo = processFn(code.data || '', code.binaryData);
+          if (nextInfo && nextInfo.mono) break;
+        }
+      }
+    }
+
     // ===================== CAMERA DECODE =====================
 
     var cameraStream = null;
@@ -392,23 +673,157 @@
     var camIsZipped = false;
     var camRsEnabled = false;
     var camRsK = 0;
+    var camProtocolVersion = 2;
+    var camChunksPerImage = 3;
     var camFacingMode = 'environment';
     var camFrameCount = 0;
     var camLastFpsTime = 0;
     var camLastFpsCount = 0;
-    var barcodeDetector = null;
-    var camScanning = false;
-    var camFallbackCanvas = document.createElement('canvas');
-    var camFallbackCtx = camFallbackCanvas.getContext('2d', { willReadFrequently: true });
+    var camScanCanvas = document.createElement('canvas');
+    var camScanCtx = camScanCanvas.getContext('2d', { willReadFrequently: true });
+    var camSignatureCanvas = document.createElement('canvas');
+    camSignatureCanvas.width = 24;
+    camSignatureCanvas.height = 24;
+    var camSignatureCtx = camSignatureCanvas.getContext('2d', { willReadFrequently: true });
+    var CAMERA_SIGNATURE_THRESHOLD = 0.02;
+    var CAMERA_REPEAT_AFTER_MS = 120;
+    var camLastSignature = null;
+    var camLastSignatureAt = 0;
+    var camWorkers = [];
+    var camWorkerBusy = [];
+    var camWorkerGeneration = 0;
+    var camScanId = 0;
+    var camWorkerFallback = false;
+    var camCompletedCount = 0;
+    var camBusyDropCount = 0;
+    var camVisualSkipCount = 0;
+    var camValidQrCount = 0;
+    var camUniqueChunkCount = 0;
+    var camScanStarted = {};
+    var camLatencyTotal = 0;
+    var camLatencyMax = 0;
+    var camChannelHits = { direct: 0, green: 0, red: 0, blue: 0 };
+    var camLastStats = null;
+    var camTransferMode = null;
+    var camTransferStartedAt = null;
+    var camTransferCompletedAt = null;
 
-    if ('BarcodeDetector' in window) {
-      BarcodeDetector.getSupportedFormats().then(function(formats) {
-        if (formats.indexOf('qr_code') >= 0) {
-          barcodeDetector = new BarcodeDetector({ formats: ['qr_code'] });
-          cameraScannerBadge.textContent = 'Native';
-          cameraScannerBadge.className = 'badge badge-success';
-        }
-      }).catch(function() {});
+    function captureCameraSignature() {
+      camSignatureCtx.drawImage(cameraVideo, 0, 0, camSignatureCanvas.width, camSignatureCanvas.height);
+      var rgba = camSignatureCtx.getImageData(0, 0,
+        camSignatureCanvas.width, camSignatureCanvas.height).data;
+      var signature = new Uint8Array(camSignatureCanvas.width * camSignatureCanvas.height);
+      for (var i = 0; i < signature.length; i++) {
+        signature[i] = (rgba[i * 4] >= 128 ? 1 : 0) |
+          (rgba[i * 4 + 1] >= 128 ? 2 : 0) |
+          (rgba[i * 4 + 2] >= 128 ? 4 : 0);
+      }
+      return signature;
+    }
+
+    function cameraSignatureChanged(signature) {
+      if (!camLastSignature || camLastSignature.length !== signature.length) return true;
+      var changedBits = 0;
+      var bitCounts = [0, 1, 1, 2, 1, 2, 2, 3];
+      for (var i = 0; i < signature.length; i++) {
+        changedBits += bitCounts[signature[i] ^ camLastSignature[i]];
+      }
+      return changedBits / (signature.length * 3) >= CAMERA_SIGNATURE_THRESHOLD;
+    }
+
+    function updateCameraChannelRanking() {
+      var channels = [
+        { name: 'green', code: 'G', count: camChannelHits.green, order: 0 },
+        { name: 'red', code: 'R', count: camChannelHits.red, order: 1 },
+        { name: 'blue', code: 'B', count: camChannelHits.blue, order: 2 }
+      ];
+      channels.sort(function(a, b) { return b.count - a.count || a.order - b.order; });
+      cameraChannelCode.textContent = channels[0].code + channels[1].code;
+      cameraChannelCounts.textContent = 'G ' + camChannelHits.green + ' · R ' +
+        camChannelHits.red + ' · B ' + camChannelHits.blue;
+    }
+
+    function activateCameraWorkerFallback(reason) {
+      if (camWorkerFallback) return;
+      camWorkerFallback = true;
+      console.warn('QR worker unavailable; using main-thread decoder:', reason);
+      stopCameraWorkers();
+      camScanStarted = {};
+      cameraScannerBadge.textContent = 'jsQR · main';
+      if (cameraStream) cameraStatus.textContent = 'Camera active — compatibility decoder';
+    }
+
+    function startCameraWorkers() {
+      stopCameraWorkers();
+      camWorkerGeneration++;
+      var generation = camWorkerGeneration;
+      var requestedWorkers = getDecodeMode() === 'bw' ? 2 : 4;
+      var reportedConcurrency = Number(navigator.hardwareConcurrency) || requestedWorkers;
+      var workerCount = Math.max(1, Math.min(requestedWorkers, reportedConcurrency));
+      for (var i = 0; i < workerCount; i++) {
+        (function(slot) {
+          var worker = new Worker('qr-worker.js');
+          worker.onmessage = function(event) {
+            if (generation !== camWorkerGeneration) return;
+            var message = event.data || {};
+            if (message.ready !== undefined) {
+              if (message.ready) {
+                camWorkerBusy[slot] = false;
+                cameraScannerBadge.textContent = 'jsQR · ' + camWorkers.length + ' workers';
+              }
+              else activateCameraWorkerFallback(message.startupError || 'worker startup failed');
+              return;
+            }
+            camWorkerBusy[slot] = false;
+            if (message.generation !== generation) return;
+            camCompletedCount++;
+            var startedAt = camScanStarted[message.id];
+            delete camScanStarted[message.id];
+            if (startedAt !== undefined) {
+              var latency = performance.now() - startedAt;
+              camLatencyTotal += latency;
+              camLatencyMax = Math.max(camLatencyMax, latency);
+            }
+            if (message.error) {
+              activateCameraWorkerFallback(message.error);
+              return;
+            }
+            var results = message.results || [];
+            for (var r = 0; r < results.length; r++) {
+              var channel = results[r].channel || 'direct';
+              var frameInfo = camProcessQR(results[r].data || '', results[r].binaryData);
+              if (frameInfo) {
+                if (camChannelHits[channel] !== undefined) camChannelHits[channel]++;
+                camValidQrCount++;
+              }
+            }
+            updateCameraChannelRanking();
+            camAfterScan();
+          };
+          worker.onerror = function(event) {
+            if (generation !== camWorkerGeneration) return;
+            var detail = [event.message, event.filename,
+              event.lineno ? 'line ' + event.lineno : ''].filter(Boolean).join(' · ');
+            activateCameraWorkerFallback(detail || 'unknown worker loading error');
+          };
+          camWorkers.push(worker);
+          camWorkerBusy.push(true);
+        })(i);
+      }
+    }
+
+    function stopCameraWorkers() {
+      camWorkerGeneration++;
+      for (var i = 0; i < camWorkers.length; i++) camWorkers[i].terminate();
+      camWorkers = [];
+      camWorkerBusy = [];
+    }
+
+    function freeCameraWorker() {
+      for (var i = 0; i < camWorkerBusy.length; i++) {
+        if (!camWorkerBusy[i]) return i;
+      }
+      return -1;
     }
 
     btnCameraStart.addEventListener('click', startCamera);
@@ -419,7 +834,8 @@
     });
 
     function startCamera() {
-      stopCamera();
+      stopCamera(true);
+      resetOtsuCaches();
 
       camDecodedChunks = {};
       camExpectedTotal = null;
@@ -427,9 +843,37 @@
       camFileName = null;
       camIsGzipped = false;
       camOriginalSize = null;
+      camIsZipped = false;
+      camRsEnabled = false;
+      camRsK = 0;
+      camProtocolVersion = 2;
+      camChunksPerImage = isMonoDecodeMode() ? 1 : 3;
       camFrameCount = 0;
       camLastFpsTime = performance.now();
       camLastFpsCount = 0;
+      camScanId = 0;
+      camWorkerFallback = false;
+      camCompletedCount = 0;
+      camBusyDropCount = 0;
+      camVisualSkipCount = 0;
+      camValidQrCount = 0;
+      camUniqueChunkCount = 0;
+      camScanStarted = {};
+      camLatencyTotal = 0;
+      camLatencyMax = 0;
+      camChannelHits = { direct: 0, green: 0, red: 0, blue: 0 };
+      updateCameraChannelRanking();
+      camLastStats = { time: camLastFpsTime, submitted: 0, completed: 0, dropped: 0,
+        visual: 0, valid: 0, unique: 0 };
+      camTransferMode = getDecodeMode() === 'bw' ? 'mono' :
+        (getDecodeMode() === 'color' ? 'color' : null);
+      camTransferStartedAt = null;
+      camTransferCompletedAt = null;
+      camLastSignature = null;
+      camLastSignatureAt = 0;
+      transferMetrics.classList.add('hidden');
+      transferMetrics.innerHTML = '';
+      startCameraWorkers();
 
       cameraChunkGrid.innerHTML = '';
       cameraChunkGrid.classList.add('hidden');
@@ -438,10 +882,16 @@
       cameraPreviewSection.classList.add('hidden');
       cameraFpsBadge.textContent = '-- fps';
       cameraFpsBadge.className = 'badge';
+      cameraQrRateBadge.textContent = '-- new/s';
+      cameraQrRateBadge.className = 'badge';
+      cameraScannerBadge.textContent = 'jsQR · starting';
       cameraChunksBadge.textContent = '0 chunks';
       cameraChunksBadge.className = 'badge';
       cameraPreviewBadge.textContent = 'scanning...';
       cameraPreviewBadge.className = 'badge badge-info';
+      cameraDiagnostics.textContent = '';
+      cameraDiagnostics.classList.remove('hidden');
+      cameraChannelRanking.classList.remove('hidden');
 
       navigator.mediaDevices.getUserMedia({
         video: { facingMode: camFacingMode, width: { ideal: 1280 }, height: { ideal: 720 } }
@@ -469,21 +919,24 @@
       });
     }
 
-    function stopCamera() {
+    function stopCamera(suppressFinish) {
       if (cameraAnimFrame) {
         cancelAnimationFrame(cameraAnimFrame);
         cameraAnimFrame = null;
       }
-      camScanning = false;
+      stopCameraWorkers();
       if (cameraStream) {
         cameraStream.getTracks().forEach(function(t) { t.stop(); });
         cameraStream = null;
       }
       cameraVideo.srcObject = null;
       cameraContainer.classList.add('hidden');
+      cameraDiagnostics.classList.add('hidden');
       btnCameraStart.classList.remove('hidden');
       btnCameraStop.classList.add('hidden');
       btnCameraSwitch.classList.add('hidden');
+
+      if (suppressFinish) return;
 
       if (camExpectedTotal && Object.keys(camDecodedChunks).length >= camExpectedTotal) {
         cameraStatus.textContent = 'All chunks captured!';
@@ -499,58 +952,111 @@
     function camScanLoop() {
       if (!cameraStream) return;
 
+      cameraAnimFrame = requestAnimationFrame(camScanLoop);
+
       var vw = cameraVideo.videoWidth;
       var vh = cameraVideo.videoHeight;
-      if (vw === 0 || vh === 0) {
-        cameraAnimFrame = requestAnimationFrame(camScanLoop);
+      if (vw === 0 || vh === 0) return;
+
+      if (camWorkerFallback) {
+        camScanJsQRFallback(vw, vh);
         return;
       }
 
-      if (camScanning) {
-        cameraAnimFrame = requestAnimationFrame(camScanLoop);
+      var slot = freeCameraWorker();
+      if (slot === -1) {
+        camBusyDropCount++;
         return;
       }
-
-      camScanning = true;
-
-      if (barcodeDetector) {
-        barcodeDetector.detect(cameraVideo).then(function(barcodes) {
-          camFrameCount++;
-          for (var i = 0; i < barcodes.length; i++) {
-            if (barcodes[i].rawValue) camProcessQR(barcodes[i].rawValue);
-          }
-          camAfterScan();
-        }).catch(function() {
-          camFrameCount++;
-          camFallbackJsQR(vw, vh);
-          camAfterScan();
-        });
-      } else {
-        camFrameCount++;
-        camFallbackJsQR(vw, vh);
-        camAfterScan();
+      var signature = captureCameraSignature();
+      var signatureNow = performance.now();
+      if (!cameraSignatureChanged(signature) && signatureNow - camLastSignatureAt < CAMERA_REPEAT_AFTER_MS) {
+        camVisualSkipCount++;
+        return;
       }
+      camLastSignature = signature;
+      camLastSignatureAt = signatureNow;
+      camScanJsQR(vw, vh, slot);
     }
 
-    function camFallbackJsQR(vw, vh) {
+    function camScanJsQR(vw, vh, workerSlot) {
       var scale = Math.min(1, 800 / vw);
-      camFallbackCanvas.width = Math.round(vw * scale);
-      camFallbackCanvas.height = Math.round(vh * scale);
-      camFallbackCtx.drawImage(cameraVideo, 0, 0, camFallbackCanvas.width, camFallbackCanvas.height);
-      var imageData = camFallbackCtx.getImageData(0, 0, camFallbackCanvas.width, camFallbackCanvas.height);
-      var code = jsQR(imageData.data, imageData.width, imageData.height, {
-        inversionAttempts: 'attemptBoth'
-      });
-      if (code && code.data) camProcessQR(code.data);
+      var scanWidth = Math.round(vw * scale);
+      var scanHeight = Math.round(vh * scale);
+      if (camScanCanvas.width !== scanWidth) camScanCanvas.width = scanWidth;
+      if (camScanCanvas.height !== scanHeight) camScanCanvas.height = scanHeight;
+      camScanCtx.drawImage(cameraVideo, 0, 0, camScanCanvas.width, camScanCanvas.height);
+      var imageData = camScanCtx.getImageData(0, 0, camScanCanvas.width, camScanCanvas.height);
+      camWorkerBusy[workerSlot] = true;
+      camFrameCount++;
+      var scanId = ++camScanId;
+      camScanStarted[scanId] = performance.now();
+      var workerMode = getDecodeMode();
+      if (workerMode === 'auto' && camTransferMode === 'color') workerMode = 'color';
+      camWorkers[workerSlot].postMessage({
+        id: scanId,
+        generation: camWorkerGeneration,
+        buffer: imageData.data.buffer,
+        width: imageData.width,
+        height: imageData.height,
+        mode: workerMode,
+        knownMono: camTransferMode === 'mono' || camChunksPerImage === 1
+      }, [imageData.data.buffer]);
+    }
+
+    function camScanJsQRFallback(vw, vh) {
+      var scale = Math.min(1, 800 / vw);
+      var scanWidth = Math.round(vw * scale);
+      var scanHeight = Math.round(vh * scale);
+      if (camScanCanvas.width !== scanWidth) camScanCanvas.width = scanWidth;
+      if (camScanCanvas.height !== scanHeight) camScanCanvas.height = scanHeight;
+      camScanCtx.drawImage(cameraVideo, 0, 0, camScanCanvas.width, camScanCanvas.height);
+      var imageData = camScanCtx.getImageData(0, 0, camScanCanvas.width, camScanCanvas.height);
+      var startedAt = performance.now();
+      camFrameCount++;
+      scanRgbFrame(imageData, function(data, binaryData) {
+        var frame = camProcessQR(data, binaryData);
+        if (frame) camValidQrCount++;
+        return frame;
+      }, camDecodedChunks, camExpectedTotal, camTransferMode === 'mono' || camChunksPerImage === 1,
+        getDecodeMode() === 'auto' && camTransferMode === 'color' ? 'color' : null);
+      camCompletedCount++;
+      var latency = performance.now() - startedAt;
+      camLatencyTotal += latency;
+      camLatencyMax = Math.max(camLatencyMax, latency);
+      camAfterScan();
     }
 
     function camAfterScan() {
-      camScanning = false;
-
       var now = performance.now();
       if (now - camLastFpsTime >= 1000) {
-        var fps = Math.round((camFrameCount - camLastFpsCount) * 1000 / (now - camLastFpsTime));
-        cameraFpsBadge.textContent = fps + ' fps';
+        var elapsed = (now - camLastStats.time) / 1000;
+        var submitRate = (camFrameCount - camLastStats.submitted) / elapsed;
+        var scanRate = (camCompletedCount - camLastStats.completed) / elapsed;
+        var dropRate = (camBusyDropCount - camLastStats.dropped) / elapsed;
+        var visualSkipRate = (camVisualSkipCount - camLastStats.visual) / elapsed;
+        var validRate = (camValidQrCount - camLastStats.valid) / elapsed;
+        var uniqueRate = (camUniqueChunkCount - camLastStats.unique) / elapsed;
+        var averageLatency = camCompletedCount ? camLatencyTotal / camCompletedCount : 0;
+        cameraFpsBadge.textContent = scanRate.toFixed(1) + ' scan/s';
+        cameraQrRateBadge.textContent = uniqueRate.toFixed(1) + ' new/s';
+        cameraDiagnostics.textContent = 'submit ' + submitRate.toFixed(1) + '/s · scan ' +
+          scanRate.toFixed(1) + '/s · new ' + uniqueRate.toFixed(1) + '/s · raw QR ' +
+          validRate.toFixed(1) + '/s · busy drops ' +
+          dropRate.toFixed(1) + '/s · same-frame skips ' + visualSkipRate.toFixed(1) +
+          '/s · latency ' + averageLatency.toFixed(0) + ' ms avg';
+        cameraDiagnostics.title = 'Max latency ' + camLatencyMax.toFixed(0) + ' ms · channel hits: direct ' +
+          camChannelHits.direct + ', green ' + camChannelHits.green + ', red ' +
+          camChannelHits.red + ', blue ' + camChannelHits.blue;
+        camLastStats = {
+          time: now,
+          submitted: camFrameCount,
+          completed: camCompletedCount,
+          dropped: camBusyDropCount,
+          visual: camVisualSkipCount,
+          valid: camValidQrCount,
+          unique: camUniqueChunkCount
+        };
         camLastFpsTime = now;
         camLastFpsCount = camFrameCount;
       }
@@ -559,26 +1065,73 @@
         var found = Object.keys(camDecodedChunks).length;
         cameraChunksBadge.textContent = found + '/' + camExpectedTotal + ' chunks';
         if (found >= camExpectedTotal) {
-          stopCamera();
+          if (camTransferCompletedAt === null) camTransferCompletedAt = performance.now();
+          stopCamera(true);
           camFinishDecode(true);
           return;
         }
-        if (camRsEnabled && found >= camRsK) {
-          stopCamera();
+        var stripedRecoverable = camProtocolVersion === 4 && QrProtocolV3.canRecoverStriped(camDecodedChunks);
+        if (camRsEnabled && (stripedRecoverable || camProtocolVersion !== 4 && found >= camRsK)) {
+          if (camTransferCompletedAt === null) camTransferCompletedAt = performance.now();
+          stopCamera(true);
           camFinishDecode(false);
           return;
         }
       }
 
-      if (cameraStream) cameraAnimFrame = requestAnimationFrame(camScanLoop);
     }
 
-    function camProcessQR(data) {
+    function camProcessQR(data, binaryData) {
       try {
+        var v3Frame = decodeV3Frame(data, binaryData);
+        if (v3Frame) {
+          var v3New = camDecodedChunks[v3Frame.i] === undefined;
+          camDecodedChunks[v3Frame.i] = v3Frame;
+          camProtocolVersion = v3Frame.v;
+          camTransferMode = (isMonoDecodeMode() || v3Frame.mono) ? 'mono' : 'color';
+          if (v3New) {
+            camUniqueChunkCount++;
+            if (camTransferStartedAt === null) camTransferStartedAt = performance.now();
+          }
+
+          if (!camExpectedTotal) {
+            camExpectedTotal = v3Frame.n;
+            camIsGzipped = v3Frame.gz;
+            camIsZipped = v3Frame.zip;
+            camRsEnabled = v3Frame.rs;
+            camRsK = v3Frame.k;
+            camChunksPerImage = (isMonoDecodeMode() || v3Frame.mono) ? 1 : 3;
+            if (v3Frame.meta) {
+              camExpectedHash = v3Frame.meta.hash;
+              camFileName = v3Frame.meta.name;
+              camOriginalSize = v3Frame.meta.originalSize;
+            }
+            camInitGrid(camExpectedTotal, camChunksPerImage);
+          } else if (v3Frame.meta) {
+            camExpectedHash = v3Frame.meta.hash;
+            camFileName = v3Frame.meta.name;
+            camOriginalSize = v3Frame.meta.originalSize;
+          }
+          camUpdateGrid();
+          camUpdatePreview();
+
+          if (v3New) {
+            cameraContainer.classList.remove('flash');
+            void cameraContainer.offsetWidth;
+            cameraContainer.classList.add('flash');
+          }
+          return { i: v3Frame.i, n: v3Frame.n, v: v3Frame.v, mono: isMonoDecodeMode() || v3Frame.mono };
+        }
+
         var chunk = JSON.parse(data);
         if ((chunk.v === 1 || chunk.v === 2) && typeof chunk.i === 'number' && typeof chunk.n === 'number' && chunk.d) {
           var isNew = camDecodedChunks[chunk.i] === undefined;
           camDecodedChunks[chunk.i] = chunk.d;
+          camTransferMode = isMonoDecodeMode() ? 'mono' : 'color';
+          if (isNew) {
+            camUniqueChunkCount++;
+            if (camTransferStartedAt === null) camTransferStartedAt = performance.now();
+          }
 
           if (!camExpectedTotal) {
             camExpectedTotal = chunk.n;
@@ -589,7 +1142,8 @@
             camIsZipped = chunk.zip === 1;
             camRsEnabled = chunk.rs === 1;
             camRsK = chunk.k || chunk.n;
-            camInitGrid(camExpectedTotal);
+            camChunksPerImage = isMonoDecodeMode() ? 1 : 3;
+            camInitGrid(camExpectedTotal, camChunksPerImage);
           }
           camUpdateGrid();
           camUpdatePreview();
@@ -599,22 +1153,25 @@
             void cameraContainer.offsetWidth;
             cameraContainer.classList.add('flash');
           }
+          return { i: chunk.i, n: chunk.n, v: chunk.v };
         }
       } catch (e) { console.warn('camProcessQR: invalid QR data', e); }
+      return null;
     }
 
     var camGridCells = [];
 
-    function camInitGrid(total) {
+    function camInitGrid(total, chunksPerImage) {
       cameraChunkGrid.innerHTML = '';
       camGridCells = [];
-      for (var i = 0; i < total; i++) {
+      var perImage = chunksPerImage || 3;
+      var numImages = Math.ceil(total / perImage);
+      for (var i = 0; i < numImages; i++) {
         var cell = document.createElement('div');
-        var isParity = camRsEnabled && i >= camRsK;
-        cell.className = 'chunk-cell' + (isParity ? ' parity' : '');
+        cell.className = 'chunk-cell';
         cell.textContent = i;
-        cell.dataset.index = i;
-        cell.title = isParity ? 'Parity chunk' : 'Data chunk';
+        cell.dataset.imageIndex = i;
+        cell.title = 'Image ' + i + ' (chunks ' + (i * perImage) + '-' + Math.min(i * perImage + perImage - 1, total - 1) + ')';
         cameraChunkGrid.appendChild(cell);
         camGridCells.push(cell);
       }
@@ -622,18 +1179,35 @@
 
     function camUpdateGrid() {
       var found = Object.keys(camDecodedChunks).length;
+      var total = camExpectedTotal;
       for (var i = 0; i < camGridCells.length; i++) {
-        camGridCells[i].className = 'chunk-cell' + (camDecodedChunks[i] !== undefined ? ' found' : '');
+        var base = i * camChunksPerImage;
+        if (camChunksPerImage === 1) {
+          var hasChunk = camDecodedChunks[base] !== undefined || (total !== null && base >= total);
+          camGridCells[i].style.background = hasChunk ? 'var(--success)' : 'var(--border)';
+          camGridCells[i].style.color = hasChunk ? '#111' : '#cdd6f4';
+        } else {
+          var hasG = camDecodedChunks[base] !== undefined || (total !== null && base >= total);
+          var hasR = camDecodedChunks[base+1] !== undefined || (total !== null && base+1 >= total);
+          var hasB = camDecodedChunks[base+2] !== undefined || (total !== null && base+2 >= total);
+          camGridCells[i].style.background = 'rgb(' + (hasR?255:40) + ',' + (hasG?255:40) + ',' + (hasB?255:40) + ')';
+          camGridCells[i].style.color = (hasR && hasG && hasB) ? '#111' : '#cdd6f4';
+        }
       }
-      if (camExpectedTotal) {
-        cameraProgress.style.width = (found / camExpectedTotal * 100).toFixed(0) + '%';
+      if (total) {
+        cameraProgress.style.width = (found / total * 100).toFixed(0) + '%';
       }
     }
 
     function camUpdatePreview() {
+      if (camProtocolVersion >= 3) {
+        camUpdatePreviewV3();
+        return;
+      }
       var found = Object.keys(camDecodedChunks).length;
       var complete = camExpectedTotal && found >= camExpectedTotal;
-      var rsEnough = camRsEnabled && found >= camRsK;
+      var rsEnough = camRsEnabled && (camProtocolVersion === 4
+        ? QrProtocolV3.canRecoverStriped(camDecodedChunks) : found >= camRsK);
       var displayComplete = complete || rsEnough;
       cameraPreviewBadge.textContent = displayComplete ? (rsEnough && !complete ? 'RS recoverable!' : 'complete!') : found + '/' + (camExpectedTotal || '?') + ' chunks';
       cameraPreviewBadge.className = 'badge ' + (displayComplete ? 'badge-success' : 'badge-info');
@@ -672,7 +1246,62 @@
       }
     }
 
+    function camUpdatePreviewV3() {
+      var found = Object.keys(camDecodedChunks).length;
+      var complete = camExpectedTotal && found >= camExpectedTotal;
+      var rsEnough = camRsEnabled && (camProtocolVersion === 4
+        ? QrProtocolV3.canRecoverStriped(camDecodedChunks) : found >= camRsK);
+      var displayComplete = complete || rsEnough;
+      cameraPreviewBadge.textContent = displayComplete ? (rsEnough && !complete ? 'RS recoverable!' : 'complete!') : found + '/' + (camExpectedTotal || '?') + ' chunks';
+      cameraPreviewBadge.className = 'badge ' + (displayComplete ? 'badge-success' : 'badge-info');
+
+      if (camProtocolVersion === 4) {
+        if (!rsEnough && !complete) { cameraPreviewCode.textContent = '[collecting recoverable stripes]'; return; }
+        try {
+          var striped = QrProtocolV3.assembleStripedData(camDecodedChunks);
+          if (!striped) { cameraPreviewCode.textContent = '[collecting recoverable stripes]'; return; }
+          var stripedBytes = striped.bytes;
+          if (camIsGzipped) { try { stripedBytes = pako.ungzip(stripedBytes); } catch (e) { cameraPreviewCode.textContent = '[decompressing...]'; return; } }
+          try { cameraPreviewCode.textContent = new TextDecoder('utf-8', { fatal: true }).decode(stripedBytes); }
+          catch (e) { cameraPreviewCode.textContent = '[Binary — ' + formatSize(stripedBytes.length) + ']'; }
+        } catch (e) { cameraPreviewCode.textContent = '[decoding...]'; }
+        return;
+      }
+
+      var first = camDecodedChunks[0];
+      if (!first || !first.meta) {
+        cameraPreviewCode.textContent = '[waiting for metadata frame]';
+        return;
+      }
+
+      try {
+        var bytes = assembleV3PreviewBytes(camDecodedChunks, camRsK, first.meta);
+        if (camIsGzipped) {
+          try { bytes = pako.ungzip(bytes); } catch (e) {
+            cameraPreviewCode.textContent = '[decompressing...]';
+            return;
+          }
+        }
+
+        try {
+          var text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+          var lines = text.split('\n');
+          cameraPreviewCode.textContent = lines.length > 20
+            ? lines.slice(0, 20).join('\n') + '\n\n... (' + lines.length + ' lines)'
+            : text;
+        } catch (e) {
+          cameraPreviewCode.textContent = '[Binary — ' + formatSize(bytes.length) + ']';
+        }
+      } catch (e) {
+        cameraPreviewCode.textContent = '[decoding...]';
+      }
+    }
+
     function camFinishDecode(allFound) {
+      if (camProtocolVersion >= 3) {
+        camFinishDecodeV3(allFound);
+        return;
+      }
       var base64Chunks = [];
       var hasAll = true;
       for (var i = 0; i < (camExpectedTotal || 0); i++) {
@@ -726,13 +1355,12 @@
         if (camIsGzipped) metaHtml += '<span class="badge badge-info">gzip</span>';
         if (camIsZipped) metaHtml += '<span class="badge badge-info">zip archive</span>';
         if (!allFound && complete) metaHtml += '<span class="badge badge-comp">RS recovered</span>';
+        var verification = verifyDecodedBytes(bytes, camExpectedHash, complete);
+        if (verification.actual && verification.actual !== String(camExpectedHash).toLowerCase()) metaHtml += '<span class="badge badge-error">got ' + verification.actual + '</span>';
 
         resultMeta.innerHTML = metaHtml;
-
-        if (complete) {
-          resultBadge.textContent = 'VERIFIED';
-          resultBadge.className = 'badge badge-success';
-        }
+        renderTransferMetrics(camTransferStartedAt, camTransferCompletedAt, bytes.length,
+          'Camera · ' + (camChunksPerImage === 1 ? 'B&W' : 'Color'));
 
         if (camIsZipped) {
           resultCode.textContent = '[' + formatSize(bytes.length) + ' ZIP archive — see files below]';
@@ -742,6 +1370,70 @@
           try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { text = '[Binary — use Download]'; }
           resultCode.textContent = text;
 
+          btnDownload.onclick = function() {
+            downloadBlob(bytes, camFileName || 'decoded-file');
+          };
+          btnCopy.onclick = function() {
+            navigator.clipboard.writeText(resultCode.textContent).then(function() {
+              btnCopy.textContent = 'Copied!';
+              setTimeout(function() { btnCopy.textContent = 'Copy to Clipboard'; }, 2000);
+            });
+          };
+        }
+      } catch (e) {
+        resultCode.textContent = 'Error: ' + e.message;
+        resultBadge.textContent = 'ERROR';
+        resultBadge.className = 'badge badge-error';
+      }
+    }
+
+    function camFinishDecodeV3(allFound) {
+      resultCard.classList.remove('hidden');
+      resultCode.textContent = '';
+
+      var assembled = assembleBinaryResult(camDecodedChunks, camExpectedTotal, camRsK, camRsEnabled, camProtocolVersion);
+      if (!assembled) {
+        resultBadge.textContent = 'INCOMPLETE';
+        resultBadge.className = 'badge badge-error';
+        resultCode.textContent = 'Incomplete: missing required chunks.';
+        return;
+      }
+
+      var bytes = assembled.bytes;
+      var meta = assembled.meta;
+      camExpectedHash = meta.hash;
+      camFileName = meta.name;
+      camOriginalSize = meta.originalSize;
+
+      try {
+        if (camIsGzipped) {
+          try { bytes = pako.ungzip(bytes); } catch (e) {
+            resultCode.textContent = 'Error: gzip decompression failed.';
+            resultBadge.textContent = 'ERROR';
+            resultBadge.className = 'badge badge-error';
+            return;
+          }
+        }
+
+        var metaHtml = '<span>' + formatSize(bytes.length) + '</span>' +
+          '<span>' + escapeHtml(camFileName || 'unknown') + '</span>' +
+          '<span>Hash: ' + (camExpectedHash || '?') + '</span>';
+        if (camIsGzipped) metaHtml += '<span class="badge badge-info">gzip</span>';
+        if (camIsZipped) metaHtml += '<span class="badge badge-info">zip archive</span>';
+        if (!allFound && assembled.recovered) metaHtml += '<span class="badge badge-comp">RS recovered</span>';
+        var verification = verifyDecodedBytes(bytes, camExpectedHash, true);
+        if (verification.actual && verification.actual !== String(camExpectedHash).toLowerCase()) metaHtml += '<span class="badge badge-error">got ' + verification.actual + '</span>';
+        resultMeta.innerHTML = metaHtml;
+        renderTransferMetrics(camTransferStartedAt, camTransferCompletedAt, bytes.length,
+          'Camera · ' + (camChunksPerImage === 1 ? 'B&W' : 'Color'));
+
+        if (camIsZipped) {
+          resultCode.textContent = '[' + formatSize(bytes.length) + ' ZIP archive — see files below]';
+          showZipBrowser(bytes);
+        } else {
+          var text;
+          try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch (e) { text = '[Binary — use Download]'; }
+          resultCode.textContent = text;
           btnDownload.onclick = function() {
             downloadBlob(bytes, camFileName || 'decoded-file');
           };
@@ -803,6 +1495,75 @@
     // Trailing null stripping above is safe because valid base64 (ASCII subset)
     // never contains \0 — any nulls are RS padding artifacts from uneven chunks.
 
+    function decodeV3Frame(data, binaryData) {
+      try {
+        if (binaryData && binaryData.length >= 2) {
+          var bytes = binaryData instanceof Uint8Array ? binaryData : new Uint8Array(binaryData);
+          var frame = QrProtocolV3.decodeFrame(bytes);
+          if (frame) return frame;
+        }
+        return QrProtocolV3.decodeFrame(data || '');
+      } catch (e) {
+        return null;
+      }
+    }
+
+    function concatByteParts(parts, limit) {
+      var total = 0;
+      for (var i = 0; i < parts.length; i++) total += parts[i].length;
+      if (typeof limit === 'number') total = Math.min(total, limit);
+      var out = new Uint8Array(total);
+      var offset = 0;
+      for (var p = 0; p < parts.length && offset < total; p++) {
+        var slice = parts[p].subarray(0, Math.min(parts[p].length, total - offset));
+        out.set(slice, offset);
+        offset += slice.length;
+      }
+      return out;
+    }
+
+    function assembleV3PreviewBytes(frameMap, k, meta) {
+      var parts = [meta.data];
+      var total = meta.data.length;
+      for (var i = 1; i < k; i++) {
+        if (!frameMap[i]) break;
+        parts.push(frameMap[i].body);
+        total += frameMap[i].body.length;
+        if (total >= meta.encodedSize) break;
+      }
+      return concatByteParts(parts, meta.encodedSize);
+    }
+
+    function assembleV3Result(frameMap, total, k, rsEnabled) {
+      var dataBodies = [];
+      var hasAllData = true;
+      for (var i = 0; i < k; i++) {
+        if (frameMap[i]) dataBodies[i] = frameMap[i].body;
+        else hasAllData = false;
+      }
+
+      var recovered = false;
+      if (!hasAllData && rsEnabled) {
+        var frames = [];
+        for (var f = 0; f < total; f++) frames[f] = frameMap[f] || null;
+        var decoded = QrProtocolV3.recoverBodies(frames, k);
+        if (!decoded) return null;
+        dataBodies = decoded;
+        recovered = true;
+      } else if (!hasAllData) {
+        return null;
+      }
+
+      var assembled = QrProtocolV3.assembleData(dataBodies);
+      assembled.recovered = recovered;
+      return assembled;
+    }
+
+    function assembleBinaryResult(frameMap, total, k, rsEnabled, version) {
+      if (version === 4) return QrProtocolV3.assembleStripedData(frameMap);
+      return assembleV3Result(frameMap, total, k, rsEnabled);
+    }
+
     // ===================== FILE UPLOAD DECODE =====================
 
     var decodedChunks = {};
@@ -814,6 +1575,23 @@
     var isZipped = false;
     var rsEnabled = false;
     var rsK = 0;
+    var protocolVersion = 2;
+    var chunksPerImage = 3;
+    var fileTransferStartedAt = null;
+    var fileTransferCompletedAt = null;
+
+    function recordFileTransferFrame(isNew) {
+      if (isNew && fileTransferStartedAt === null) fileTransferStartedAt = performance.now();
+      if (fileTransferCompletedAt === null &&
+          transferIsRecoverable(decodedChunks, expectedTotal, rsK, rsEnabled, protocolVersion)) {
+        fileTransferCompletedAt = performance.now();
+      }
+    }
+
+    function fileTransferSource() {
+      var format = isApng ? 'APNG upload' : (isGif ? 'GIF upload' : 'Video upload');
+      return format + ' · ' + (chunksPerImage === 1 ? 'B&W' : 'Color');
+    }
 
     dropZone.addEventListener('click', function() { fileInput.click(); });
     dropZone.addEventListener('dragover', function(e) { e.preventDefault(); dropZone.classList.add('dragover'); });
@@ -830,11 +1608,12 @@
     function handleFile(file) {
       videoFile = file;
       isGif = file.type === 'image/gif' || file.name.toLowerCase().endsWith('.gif');
+      isApng = file.type === 'image/apng' || file.name.toLowerCase().endsWith('.apng');
 
       videoPreview.classList.add('hidden');
       gifPreview.classList.add('hidden');
 
-      if (isGif) {
+      if (isGif || isApng) {
         gifPreview.src = URL.createObjectURL(file);
         gifPreview.classList.remove('hidden');
       } else {
@@ -851,6 +1630,15 @@
       fileName = null;
       isGzipped = false;
       originalSize = null;
+      isZipped = false;
+      rsEnabled = false;
+      rsK = 0;
+      protocolVersion = 2;
+      chunksPerImage = isMonoDecodeMode() ? 1 : 3;
+      fileTransferStartedAt = null;
+      fileTransferCompletedAt = null;
+      transferMetrics.classList.add('hidden');
+      transferMetrics.innerHTML = '';
       decodeStatus.textContent = 'Ready to decode';
       decodeProgress.style.width = '0%';
       chunkGrid.innerHTML = '';
@@ -858,8 +1646,13 @@
     }
 
     btnDecode.addEventListener('click', function() {
+      resetOtsuCaches();
+      fileTransferStartedAt = null;
+      fileTransferCompletedAt = null;
       if (isGif) {
         decodeGif();
+      } else if (isApng) {
+        decodeApng();
       } else {
         decodeVideo();
       }
@@ -997,48 +1790,272 @@
         return { frames: frames, width: screenW, height: screenH };
       }
 
-      return { parseFrames: parseFrames };
+      function* parseFramesGen(gifData) {
+        var d = gifData;
+        var pos = 0;
+        if (d[0] !== 0x47 || d[1] !== 0x49 || d[2] !== 0x46) return;
+        pos = 6;
+        var screenW = d[pos] | (d[pos + 1] << 8); pos += 2;
+        var screenH = d[pos] | (d[pos + 1] << 8); pos += 2;
+        var packed = d[pos]; pos++;
+        pos += 2;
+        var gctFlag = (packed >> 7) & 1;
+        var gctSize = gctFlag ? (3 * (1 << ((packed & 7) + 1))) : 0;
+        var gct = null;
+        if (gctFlag) {
+          gct = new Uint8Array(gctSize);
+          for (var gi = 0; gi < gctSize; gi++) gct[gi] = d[pos + gi];
+          pos += gctSize;
+        }
+        yield { type: 'header', width: screenW, height: screenH };
+        var transIdx = -1;
+        while (pos < d.length - 1) {
+          var b = d[pos];
+          if (b === 0x3B) break;
+          if (b === 0x21) {
+            if (pos + 2 > d.length) break;
+            pos++; var label = d[pos]; pos++;
+            if (label === 0xF9) {
+              if (pos + 5 > d.length) break;
+              pos++; var gcPacked = d[pos]; pos++;
+              transIdx = (gcPacked & 1) ? d[pos + 2] : -1;
+              pos += 3; pos++;
+            } else {
+              while (pos < d.length) { var esz = d[pos]; pos++; if (esz === 0) break; if (pos + esz > d.length) break; pos += esz; }
+            }
+          } else if (b === 0x2C) {
+            if (pos + 9 > d.length) break;
+            pos++;
+            var imgL = d[pos] | (d[pos + 1] << 8); pos += 2;
+            var imgT = d[pos] | (d[pos + 1] << 8); pos += 2;
+            var imgW = d[pos] | (d[pos + 1] << 8); pos += 2;
+            var imgH = d[pos] | (d[pos + 1] << 8); pos += 2;
+            var imgPacked = d[pos]; pos++;
+            var lct = gct;
+            if ((imgPacked >> 7) & 1) {
+              var lctSize = 3 * (1 << ((imgPacked & 7) + 1));
+              if (pos + lctSize > d.length) break;
+              lct = new Uint8Array(d.buffer, d.byteOffset + pos, lctSize);
+              pos += lctSize;
+            }
+            if (pos >= d.length) break;
+            var minCodeSz = d[pos]; pos++;
+            var lzwBytes = [];
+            while (pos < d.length) { var fsz = d[pos]; pos++; if (fsz === 0) break; if (pos + fsz > d.length) break; for (var fj = 0; fj < fsz; fj++) lzwBytes.push(d[pos++]); }
+            var pixels = lzwDecode(lzwBytes, minCodeSz, imgW * imgH);
+            var rgba = new Uint8ClampedArray(imgW * imgH * 4);
+            var ct = lct || gct;
+            if (!ct) { yield { type: 'frame', rgba: rgba, width: imgW, height: imgH, left: imgL, top: imgT }; continue; }
+            for (var fp = 0; fp < pixels.length; fp++) {
+              var ci = pixels[fp]; var off = ci * 3;
+              if (off + 2 >= ct.length) continue;
+              rgba[fp * 4] = ct[off]; rgba[fp * 4 + 1] = ct[off + 1]; rgba[fp * 4 + 2] = ct[off + 2]; rgba[fp * 4 + 3] = (ci === transIdx) ? 0 : 255;
+            }
+            yield { type: 'frame', rgba: rgba, width: imgW, height: imgH, left: imgL, top: imgT };
+          } else { pos++; }
+        }
+      }
+
+      return { parseFrames: parseFrames, parseFramesGen: parseFramesGen };
     })();
 
-    function decodeGif() {
+    var ApngParser = (function() {
+      function readUint32(data, offset) {
+        return ((data[offset] * 0x1000000) + (data[offset + 1] << 16) +
+          (data[offset + 2] << 8) + data[offset + 3]) >>> 0;
+      }
+
+      function chunkType(data, offset) {
+        return String.fromCharCode(data[offset], data[offset + 1], data[offset + 2], data[offset + 3]);
+      }
+
+      function join(parts) {
+        var length = 0;
+        for (var i = 0; i < parts.length; i++) length += parts[i].length;
+        var out = new Uint8Array(length);
+        var offset = 0;
+        for (var p = 0; p < parts.length; p++) { out.set(parts[p], offset); offset += parts[p].length; }
+        return out;
+      }
+
+      function paeth(a, b, c) {
+        var p = a + b - c, pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+        return pa <= pb && pa <= pc ? a : (pb <= pc ? b : c);
+      }
+
+      function inflateFrame(frame, palette, bitDepth) {
+        var packed = pako.inflate(join(frame.parts));
+        var rowBytes = Math.ceil(frame.width * bitDepth / 8);
+        var expected = (rowBytes + 1) * frame.height;
+        if (packed.length < expected) throw new Error('Truncated APNG frame data');
+        var rows = new Uint8Array(rowBytes * frame.height);
+        var sourceOffset = 0;
+        for (var y = 0; y < frame.height; y++) {
+          var filter = packed[sourceOffset++];
+          var rowOffset = y * rowBytes;
+          var previousOffset = rowOffset - rowBytes;
+          for (var x = 0; x < rowBytes; x++) {
+            var raw = packed[sourceOffset++];
+            var left = x ? rows[rowOffset + x - 1] : 0;
+            var up = y ? rows[previousOffset + x] : 0;
+            var upperLeft = y && x ? rows[previousOffset + x - 1] : 0;
+            if (filter === 1) raw = (raw + left) & 255;
+            else if (filter === 2) raw = (raw + up) & 255;
+            else if (filter === 3) raw = (raw + Math.floor((left + up) / 2)) & 255;
+            else if (filter === 4) raw = (raw + paeth(left, up, upperLeft)) & 255;
+            else if (filter !== 0) throw new Error('Unsupported PNG filter');
+            rows[rowOffset + x] = raw;
+          }
+        }
+
+        var rgba = new Uint8ClampedArray(frame.width * frame.height * 4);
+        var mask = (1 << bitDepth) - 1;
+        for (var py = 0; py < frame.height; py++) {
+          var packedRow = py * rowBytes;
+          for (var px = 0; px < frame.width; px++) {
+            var bit = px * bitDepth;
+            var index = (rows[packedRow + (bit >> 3)] >> (8 - bitDepth - (bit & 7))) & mask;
+            var paletteOffset = index * 3;
+            var target = (py * frame.width + px) * 4;
+            rgba[target] = palette[paletteOffset] || 0;
+            rgba[target + 1] = palette[paletteOffset + 1] || 0;
+            rgba[target + 2] = palette[paletteOffset + 2] || 0;
+            rgba[target + 3] = 255;
+          }
+        }
+        return rgba;
+      }
+
+      function parse(data) {
+        var signature = [137,80,78,71,13,10,26,10];
+        for (var s = 0; s < signature.length; s++) if (data[s] !== signature[s]) return null;
+        var pos = 8, width = 0, height = 0, bitDepth = 0, colorType = -1;
+        var palette = null, frames = [], current = null, animated = false;
+        while (pos + 12 <= data.length) {
+          var length = readUint32(data, pos); pos += 4;
+          var type = chunkType(data, pos); pos += 4;
+          if (pos + length + 4 > data.length) throw new Error('Truncated PNG chunk');
+          var body = data.subarray(pos, pos + length); pos += length + 4;
+          if (type === 'IHDR') {
+            width = readUint32(body, 0); height = readUint32(body, 4);
+            bitDepth = body[8]; colorType = body[9];
+          } else if (type === 'PLTE') palette = new Uint8Array(body);
+          else if (type === 'acTL') animated = true;
+          else if (type === 'fcTL') {
+            if (current) frames.push(current);
+            current = { width: readUint32(body, 4), height: readUint32(body, 8),
+              left: readUint32(body, 12), top: readUint32(body, 16), parts: [] };
+          } else if (type === 'IDAT') {
+            if (!current) current = { width: width, height: height, left: 0, top: 0, parts: [] };
+            current.parts.push(new Uint8Array(body));
+          } else if (type === 'fdAT') {
+            if (!current || body.length < 4) throw new Error('Invalid APNG frame data');
+            current.parts.push(new Uint8Array(body.subarray(4)));
+          } else if (type === 'IEND') break;
+        }
+        if (current) frames.push(current);
+        if (!animated || !frames.length || !palette || colorType !== 3 ||
+            [1, 2, 4, 8].indexOf(bitDepth) === -1) return null;
+        return { width: width, height: height, bitDepth: bitDepth, palette: palette, frames: frames };
+      }
+
+      return { parse: parse, inflateFrame: inflateFrame };
+    })();
+
+    async function decodeApng() {
       cancelling = false;
       btnDecode.disabled = true;
       btnCancel.classList.remove('hidden');
       decodedChunks = {};
       expectedTotal = null;
+      chunksPerImage = isMonoDecodeMode() ? 1 : 3;
+
+      try {
+        decodeStatus.textContent = 'Parsing APNG...';
+        var data = new Uint8Array(await videoFile.arrayBuffer());
+        var animation = ApngParser.parse(data);
+        if (!animation) throw new Error('Unsupported APNG (indexed APNG export expected)');
+        var canvas = document.createElement('canvas');
+        canvas.width = animation.width; canvas.height = animation.height;
+        var ctx = canvas.getContext('2d', { willReadFrequently: true });
+
+        for (var i = 0; i < animation.frames.length && !cancelling; i++) {
+          var frame = animation.frames[i];
+          var rgba = ApngParser.inflateFrame(frame, animation.palette, animation.bitDepth);
+          ctx.putImageData(new ImageData(rgba, frame.width, frame.height), frame.left, frame.top);
+          var fullImage = ctx.getImageData(0, 0, animation.width, animation.height);
+          scanRgbFrame(fullImage, processQRData, decodedChunks, expectedTotal, chunksPerImage === 1);
+          var found = Object.keys(decodedChunks).length;
+          var total = expectedTotal || '?';
+          decodeProgress.style.width = (((i + 1) / animation.frames.length) * 100).toFixed(0) + '%';
+          decodeStatus.textContent = 'Scanned APNG frame ' + (i + 1) + ', found ' + found + '/' + total;
+          if ((i + 1) % 10 === 0) await new Promise(function(resolve) { setTimeout(resolve, 0); });
+          if (expectedTotal && found >= expectedTotal) break;
+        }
+
+        decodeProgress.style.width = '100%';
+        if (cancelling) { decodeStatus.textContent = 'Cancelled.'; return; }
+        finishDecoding();
+      } catch (error) {
+        decodeStatus.textContent = 'Could not decode APNG: ' + (error.message || error);
+      } finally {
+        btnDecode.disabled = false;
+        btnCancel.classList.add('hidden');
+      }
+    }
+
+    async function decodeGif() {
+      cancelling = false;
+      btnDecode.disabled = true;
+      btnCancel.classList.remove('hidden');
+      decodedChunks = {};
+      expectedTotal = null;
+      chunksPerImage = isMonoDecodeMode() ? 1 : 3;
 
       var reader = new FileReader();
-      reader.onload = function() {
+      reader.onload = async function() {
         var data = new Uint8Array(reader.result);
-        var result = GifParser.parseFrames(data);
 
-        if (!result || result.frames.length === 0) {
+        decodeStatus.textContent = 'Parsing GIF...';
+        await new Promise(function(r) { setTimeout(r, 0); });
+
+        var gen = GifParser.parseFramesGen(data);
+        var first = gen.next();
+        if (first.done || !first.value || first.value.type !== 'header') {
           decodeStatus.textContent = 'Could not parse GIF frames.';
           btnDecode.disabled = false;
           btnCancel.classList.add('hidden');
           return;
         }
 
+        var screenW = first.value.width;
+        var screenH = first.value.height;
         var canvas = document.createElement('canvas');
-        canvas.width = result.width;
-        canvas.height = result.height;
+        canvas.width = screenW;
+        canvas.height = screenH;
         var ctx = canvas.getContext('2d', { willReadFrequently: true });
-        var prevData = ctx.createImageData(result.width, result.height);
+        var prevData = ctx.createImageData(screenW, screenH);
+        var frameCount = 0;
 
-        for (var f = 0; f < result.frames.length && !cancelling; f++) {
-          var frame = result.frames[f];
+        for (var step = gen.next(); !step.done && !cancelling; step = gen.next()) {
+          var frame = step.value;
+          frameCount++;
           ctx.putImageData(prevData, 0, 0);
           var frameImg = new ImageData(frame.rgba, frame.width, frame.height);
           ctx.putImageData(frameImg, frame.left, frame.top);
-          prevData = ctx.getImageData(0, 0, result.width, result.height);
-          var fullImg = ctx.getImageData(0, 0, result.width, result.height);
-          var code = jsQR(fullImg.data, fullImg.width, fullImg.height, { inversionAttempts: 'attemptBoth' });
-          if (code && code.data) processQRData(code.data);
-          var pct = ((f + 1) / result.frames.length * 100).toFixed(0);
-          decodeProgress.style.width = pct + '%';
+          prevData = ctx.getImageData(0, 0, screenW, screenH);
+          var fullImg = ctx.getImageData(0, 0, screenW, screenH);
+          scanRgbFrame(fullImg, processQRData, decodedChunks, expectedTotal, chunksPerImage === 1);
+
           var found = Object.keys(decodedChunks).length;
           var total = expectedTotal || '?';
-          decodeStatus.textContent = 'Scanned frame ' + (f + 1) + '/' + result.frames.length + ', found ' + found + '/' + total;
+          if (expectedTotal) decodeProgress.style.width = (found / expectedTotal * 100).toFixed(0) + '%';
+          decodeStatus.textContent = 'Scanned frame ' + frameCount + ', found ' + found + '/' + total;
+
+          if (frameCount % 20 === 0) {
+            await new Promise(function(r) { setTimeout(r, 0); });
+          }
+
           if (expectedTotal && found >= expectedTotal) break;
         }
 
@@ -1057,6 +2074,7 @@
       btnCancel.classList.remove('hidden');
       decodedChunks = {};
       expectedTotal = null;
+      chunksPerImage = isMonoDecodeMode() ? 1 : 3;
 
       var video = document.createElement('video');
       video.muted = true;
@@ -1082,9 +2100,8 @@
         canvas.height = Math.min(vh, 960);
         ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
         var imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-        var code = jsQR(imageData.data, imageData.width, imageData.height, { inversionAttempts: 'attemptBoth' });
         framesScanned++;
-        if (code && code.data) processQRData(code.data);
+        scanRgbFrame(imageData, processQRData, decodedChunks, expectedTotal, chunksPerImage === 1);
         var pct = Math.min((time / duration) * 100, 99);
         decodeProgress.style.width = pct + '%';
         var found = Object.keys(decodedChunks).length;
@@ -1101,10 +2118,40 @@
       finishDecoding();
     }
 
-    function processQRData(data) {
+    function processQRData(data, binaryData) {
       try {
+        var v3Frame = decodeV3Frame(data, binaryData);
+        if (v3Frame) {
+          var frameIsNew = decodedChunks[v3Frame.i] === undefined;
+          decodedChunks[v3Frame.i] = v3Frame;
+          protocolVersion = v3Frame.v;
+          if (!expectedTotal) {
+            expectedTotal = v3Frame.n;
+            isGzipped = v3Frame.gz;
+            isZipped = v3Frame.zip;
+            rsEnabled = v3Frame.rs;
+            rsK = v3Frame.k;
+            chunksPerImage = (isMonoDecodeMode() || v3Frame.mono) ? 1 : 3;
+            if (v3Frame.meta) {
+              expectedHash = v3Frame.meta.hash;
+              fileName = v3Frame.meta.name;
+              originalSize = v3Frame.meta.originalSize;
+            }
+            initChunkGrid(expectedTotal, chunksPerImage);
+          } else if (v3Frame.meta) {
+            expectedHash = v3Frame.meta.hash;
+            fileName = v3Frame.meta.name;
+            originalSize = v3Frame.meta.originalSize;
+          }
+          updateChunkGrid();
+          updatePreview();
+          recordFileTransferFrame(frameIsNew);
+          return { i: v3Frame.i, n: v3Frame.n, v: v3Frame.v, mono: isMonoDecodeMode() || v3Frame.mono };
+        }
+
         var chunk = JSON.parse(data);
         if ((chunk.v === 1 || chunk.v === 2) && typeof chunk.i === 'number' && typeof chunk.n === 'number' && chunk.d) {
+          var chunkIsNew = decodedChunks[chunk.i] === undefined;
           decodedChunks[chunk.i] = chunk.d;
           if (!expectedTotal) {
             expectedTotal = chunk.n;
@@ -1115,26 +2162,31 @@
             isZipped = chunk.zip === 1;
             rsEnabled = chunk.rs === 1;
             rsK = chunk.k || chunk.n;
-            initChunkGrid(expectedTotal);
+            chunksPerImage = isMonoDecodeMode() ? 1 : 3;
+            initChunkGrid(expectedTotal, chunksPerImage);
           }
           updateChunkGrid();
           updatePreview();
+          recordFileTransferFrame(chunkIsNew);
+          return { i: chunk.i, n: chunk.n, v: chunk.v };
         }
       } catch (e) { console.warn('processQRData: invalid QR data', e); }
+      return null;
     }
 
     var fileGridCells = [];
 
-    function initChunkGrid(total) {
+    function initChunkGrid(total, perImageArg) {
       chunkGrid.innerHTML = '';
       fileGridCells = [];
-      for (var i = 0; i < total; i++) {
+      var perImage = perImageArg || 3;
+      var numImages = Math.ceil(total / perImage);
+      for (var i = 0; i < numImages; i++) {
         var cell = document.createElement('div');
-        var isParity = rsEnabled && i >= rsK;
-        cell.className = 'chunk-cell' + (isParity ? ' parity' : '');
+        cell.className = 'chunk-cell';
         cell.textContent = i;
-        cell.dataset.index = i;
-        cell.title = isParity ? 'Parity chunk' : 'Data chunk';
+        cell.dataset.imageIndex = i;
+        cell.title = 'Image ' + i + ' (chunks ' + (i * perImage) + '-' + Math.min(i * perImage + perImage - 1, total - 1) + ')';
         chunkGrid.appendChild(cell);
         fileGridCells.push(cell);
       }
@@ -1143,17 +2195,34 @@
     function updateChunkGrid() {
       var found = Object.keys(decodedChunks).length;
       chunkInfo.textContent = found + ' / ' + expectedTotal;
+      var total = expectedTotal;
       for (var i = 0; i < fileGridCells.length; i++) {
-        fileGridCells[i].className = 'chunk-cell' + (decodedChunks[i] !== undefined ? ' found' : ' missing');
+        var base = i * chunksPerImage;
+        if (chunksPerImage === 1) {
+          var hasChunk = decodedChunks[base] !== undefined || (total !== null && base >= total);
+          fileGridCells[i].style.background = hasChunk ? 'var(--success)' : 'var(--border)';
+          fileGridCells[i].style.color = hasChunk ? '#111' : '#cdd6f4';
+        } else {
+          var hasG = decodedChunks[base] !== undefined || (total !== null && base >= total);
+          var hasR = decodedChunks[base+1] !== undefined || (total !== null && base+1 >= total);
+          var hasB = decodedChunks[base+2] !== undefined || (total !== null && base+2 >= total);
+          fileGridCells[i].style.background = 'rgb(' + (hasR?255:40) + ',' + (hasG?255:40) + ',' + (hasB?255:40) + ')';
+          fileGridCells[i].style.color = (hasR && hasG && hasB) ? '#111' : '#cdd6f4';
+        }
       }
     }
 
     function updatePreview() {
+      if (protocolVersion >= 3) {
+        updatePreviewV3();
+        return;
+      }
       var found = Object.keys(decodedChunks).length;
       if (found === 0) return;
       previewSection.classList.remove('hidden');
       var complete = expectedTotal && found >= expectedTotal;
-      var rsEnough = rsEnabled && found >= rsK;
+      var rsEnough = rsEnabled && (protocolVersion === 4
+        ? QrProtocolV3.canRecoverStriped(decodedChunks) : found >= rsK);
       var displayComplete = complete || rsEnough;
       previewBadge.textContent = displayComplete ? (rsEnough && !complete ? 'RS recoverable' : 'complete') : 'partial (' + found + '/' + expectedTotal + ')';
       previewBadge.className = 'badge ' + (displayComplete ? 'badge-success' : 'badge-info');
@@ -1178,11 +2247,56 @@
       } catch (e) { previewCode.textContent = '[decoding...]'; }
     }
 
+    function updatePreviewV3() {
+      var found = Object.keys(decodedChunks).length;
+      if (found === 0) return;
+      previewSection.classList.remove('hidden');
+      var complete = expectedTotal && found >= expectedTotal;
+      var rsEnough = rsEnabled && (protocolVersion === 4
+        ? QrProtocolV3.canRecoverStriped(decodedChunks) : found >= rsK);
+      var displayComplete = complete || rsEnough;
+      previewBadge.textContent = displayComplete ? (rsEnough && !complete ? 'RS recoverable' : 'complete') : 'partial (' + found + '/' + expectedTotal + ')';
+      previewBadge.className = 'badge ' + (displayComplete ? 'badge-success' : 'badge-info');
+
+      if (protocolVersion === 4) {
+        if (!rsEnough && !complete) { previewCode.textContent = '[collecting recoverable stripes]'; return; }
+        try {
+          var striped = QrProtocolV3.assembleStripedData(decodedChunks);
+          if (!striped) { previewCode.textContent = '[collecting recoverable stripes]'; return; }
+          var stripedBytes = striped.bytes;
+          if (isGzipped) { try { stripedBytes = pako.ungzip(stripedBytes); } catch (e) { previewCode.textContent = '[decompressing...]'; return; } }
+          try { previewCode.textContent = new TextDecoder('utf-8', { fatal: true }).decode(stripedBytes); }
+          catch (e) { previewCode.textContent = '[Binary — ' + formatSize(stripedBytes.length) + ']'; }
+        } catch (e) { previewCode.textContent = '[decoding...]'; }
+        return;
+      }
+
+      var first = decodedChunks[0];
+      if (!first || !first.meta) {
+        previewCode.textContent = '[waiting for metadata frame]';
+        return;
+      }
+
+      try {
+        var bytes = assembleV3PreviewBytes(decodedChunks, rsK, first.meta);
+        if (isGzipped) { try { bytes = pako.ungzip(bytes); } catch (e) { previewCode.textContent = '[decompressing...]'; return; } }
+        try {
+          var text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+          var lines = text.split('\n');
+          previewCode.textContent = lines.length > 30 ? lines.slice(0, 30).join('\n') + '\n\n... (' + lines.length + ' lines)' : text;
+        } catch (e) { previewCode.textContent = '[Binary — ' + formatSize(bytes.length) + ']'; }
+        previewMeta.innerHTML = '<span>' + formatSize(bytes.length) + '</span>' +
+          (fileName ? '<span>' + escapeHtml(fileName) + '</span>' : '') +
+          (isGzipped ? '<span class="badge badge-info">gzip</span>' : '');
+      } catch (e) { previewCode.textContent = '[decoding...]'; }
+    }
+
     function finishDecoding() {
       var foundCount = Object.keys(decodedChunks).length;
       var allFound = expectedTotal && foundCount >= expectedTotal;
 
-      if (!allFound && rsEnabled && foundCount >= rsK) {
+      var stripedRecoverable = protocolVersion === 4 && QrProtocolV3.canRecoverStriped(decodedChunks);
+      if (!allFound && rsEnabled && (stripedRecoverable || protocolVersion !== 4 && foundCount >= rsK)) {
         decodeStatus.textContent = 'RS recovery: ' + foundCount + '/' + (expectedTotal || '?') + ' chunks (need ' + rsK + ').';
         assembleResult(false, true);
         return;
@@ -1198,6 +2312,10 @@
     }
 
     function assembleResult(complete, useRS) {
+      if (protocolVersion >= 3) {
+        assembleResultV3(complete, useRS);
+        return;
+      }
       resultCard.classList.remove('hidden');
       resultCode.textContent = '';
       if (!complete && !useRS) { resultBadge.textContent = 'INCOMPLETE'; resultBadge.className = 'badge badge-error'; }
@@ -1236,8 +2354,10 @@
         if (isGzipped) metaHtml += '<span class="badge badge-info">gzip</span>';
         if (isZipped) metaHtml += '<span class="badge badge-info">zip archive</span>';
         if (useRS && finalComplete) metaHtml += '<span class="badge badge-comp">RS recovered</span>';
+        var verification = verifyDecodedBytes(bytes, expectedHash, finalComplete);
+        if (verification.actual && verification.actual !== String(expectedHash).toLowerCase()) metaHtml += '<span class="badge badge-error">got ' + verification.actual + '</span>';
         resultMeta.innerHTML = metaHtml;
-        if (finalComplete) { resultBadge.textContent = 'VERIFIED'; resultBadge.className = 'badge badge-success'; }
+        renderTransferMetrics(fileTransferStartedAt, fileTransferCompletedAt, bytes.length, fileTransferSource());
 
         if (isZipped) {
           resultCode.textContent = '[' + formatSize(bytes.length) + ' ZIP archive — see files below]';
@@ -1245,6 +2365,60 @@
         } else {
           var text;
           try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { text = '[Binary \u2014 use Download]'; }
+          resultCode.textContent = text;
+
+          btnDownload.onclick = function() {
+            downloadBlob(bytes, fileName || 'decoded-file');
+          };
+          btnCopy.onclick = function() {
+            navigator.clipboard.writeText(resultCode.textContent).then(function() {
+              btnCopy.textContent = 'Copied!';
+              setTimeout(function() { btnCopy.textContent = 'Copy to Clipboard'; }, 2000);
+            });
+          };
+        }
+      } catch (e) {
+        resultCode.textContent = 'Error: ' + e.message;
+        resultBadge.textContent = 'ERROR'; resultBadge.className = 'badge badge-error';
+      }
+    }
+
+    function assembleResultV3(complete, useRS) {
+      resultCard.classList.remove('hidden');
+      resultCode.textContent = '';
+
+      var assembled = assembleBinaryResult(decodedChunks, expectedTotal, rsK, rsEnabled, protocolVersion);
+      if (!assembled) {
+        resultBadge.textContent = 'INCOMPLETE';
+        resultBadge.className = 'badge badge-error';
+        resultCode.textContent = 'Incomplete: missing required chunks.';
+        return;
+      }
+
+      var bytes = assembled.bytes;
+      var meta = assembled.meta;
+      expectedHash = meta.hash;
+      fileName = meta.name;
+      originalSize = meta.originalSize;
+
+      try {
+        if (isGzipped) { try { bytes = pako.ungzip(bytes); } catch (e) { resultCode.textContent = 'Error: gzip failed.'; resultBadge.textContent = 'ERROR'; resultBadge.className = 'badge badge-error'; return; } }
+
+        var metaHtml = '<span>' + formatSize(bytes.length) + '</span><span>' + escapeHtml(fileName || 'unknown') + '</span><span>Hash: ' + (expectedHash || '?') + '</span>';
+        if (isGzipped) metaHtml += '<span class="badge badge-info">gzip</span>';
+        if (isZipped) metaHtml += '<span class="badge badge-info">zip archive</span>';
+        if ((useRS || assembled.recovered) && assembled.recovered) metaHtml += '<span class="badge badge-comp">RS recovered</span>';
+        var verification = verifyDecodedBytes(bytes, expectedHash, true);
+        if (verification.actual && verification.actual !== String(expectedHash).toLowerCase()) metaHtml += '<span class="badge badge-error">got ' + verification.actual + '</span>';
+        resultMeta.innerHTML = metaHtml;
+        renderTransferMetrics(fileTransferStartedAt, fileTransferCompletedAt, bytes.length, fileTransferSource());
+
+        if (isZipped) {
+          resultCode.textContent = '[' + formatSize(bytes.length) + ' ZIP archive — see files below]';
+          showZipBrowser(bytes);
+        } else {
+          var text;
+          try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch (e) { text = '[Binary — use Download]'; }
           resultCode.textContent = text;
 
           btnDownload.onclick = function() {
